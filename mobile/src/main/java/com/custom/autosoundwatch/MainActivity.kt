@@ -1,6 +1,7 @@
 package com.custom.autosoundwatch
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -33,6 +34,17 @@ class MainActivity : Activity() {
     private var screen = Screen.HOME
     private var isReceiverRegistered = false
     private var toneGenerator: ToneGenerator? = null
+    private var pendingMonitoringEnable = false
+    private var openedDndSettings = false
+    private val connectionHandler = Handler(Looper.getMainLooper())
+    private val connectionRefresh = object : Runnable {
+        override fun run() {
+            if (!isFinishing) {
+                PhoneStateCoordinator.refreshConnection(this@MainActivity)
+                connectionHandler.postDelayed(this, CONNECTION_REFRESH_INTERVAL_MS)
+            }
+        }
+    }
 
     private val uiReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -69,7 +81,34 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (pendingMonitoringEnable) {
+            pendingMonitoringEnable = false
+            if (PhoneAudioController.hasNotificationPolicyAccess(this)) {
+                PhoneStateCoordinator.startMonitoring(this)
+                screen = Screen.HOME
+                Toast.makeText(this, "Доступ разрешён, мониторинг включён", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Доступ не выдан. Режимы «Вибрация» и «Без звука» не будут переключаться.", Toast.LENGTH_LONG).show()
+            }
+        } else if (openedDndSettings &&
+            PhoneAudioController.hasNotificationPolicyAccess(this) &&
+            PhonePrefs.preferences(this).getBoolean(PhonePrefs.KEY_MONITORING, false)
+        ) {
+            val state = PhonePrefs.defaultState(this)
+            PhoneAudioController.captureOriginalIfNeeded(this)
+            PhoneAudioController.applyProfile(this, state)
+            PhonePrefs.preferences(this).edit().putString(PhonePrefs.KEY_APPLIED_STATE, state).apply()
+        }
+        openedDndSettings = false
+        PhoneStateCoordinator.refreshConnection(this)
         if (screen == Screen.SETTINGS) renderCurrentScreen()
+        connectionHandler.removeCallbacks(connectionRefresh)
+        connectionHandler.postDelayed(connectionRefresh, CONNECTION_REFRESH_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        connectionHandler.removeCallbacks(connectionRefresh)
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -112,35 +151,53 @@ class MainActivity : Activity() {
             )
         )
         addSpace(content, 8)
+        val watchError = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
         val stateText = when {
             !enabled -> "Запустите мониторинг, чтобы связать звук телефона с часами."
-            !connected -> "Связь с часами потеряна"
-            !watchRunning -> "Ожидание ответа часов…"
+            !connected -> "Телефон не видит часы. Проверьте Galaxy Wearable и установите оба APK из одного Actions run."
+            watchError == "permission" -> "На часах разрешите доступ к датчикам тела и запустите мониторинг."
+            watchError == "sensor" -> "Сервис часов запущен, но датчик снятия не найден."
+            !watchRunning -> "Часы подключены — ожидаю запуск мониторинга…"
             onWrist -> "Часы на руке — звук ${ringPercent}%"
             else -> "Часы сняты — звук ${ringPercent}%"
         }
         content.addView(textView(stateText, 15f, Color.WHITE))
-        if (enabled && connected && watchRunning) {
-            addSpace(content, 8)
+        if (enabled && (!connected || !watchRunning)) {
+            content.addView(
+                capsuleButton("Повторить синхронизацию") {
+                    PhoneStateCoordinator.refreshConnection(this)
+                }, matchParentParams(top = 10)
+            )
+        }
+
+        val hasDndAccess = PhoneAudioController.hasNotificationPolicyAccess(this)
+        if (!hasDndAccess) {
+            addSpace(content, 10)
             content.addView(
                 textView(
-                    if (PhoneAudioController.hasNotificationPolicyAccess(this)) {
-                        "Профиль телефона применён"
-                    } else {
-                        "Для режимов «Без звука» выдайте доступ к Не беспокоить"
-                    },
+                    "Без доступа к «Не беспокоить» Android может не переключать режимы «Вибрация» и «Без звука».",
                     12f,
                     MUTED
                 )
             )
+            content.addView(
+                capsuleButton("Разрешить переключение режимов") { openNotificationPolicySettings() },
+                matchParentParams(top = 8)
+            )
+        } else if (enabled && connected && watchRunning) {
+            addSpace(content, 8)
+            content.addView(textView("Профиль телефона применён", 12f, TEAL))
         }
 
         addSpace(content, 24)
         content.addView(
             capsuleButton(if (enabled) "Остановить" else "Запустить") {
-                if (enabled) PhoneStateCoordinator.stopMonitoring(this)
-                else PhoneStateCoordinator.startMonitoring(this)
-                renderCurrentScreen()
+                if (enabled) {
+                    PhoneStateCoordinator.stopMonitoring(this)
+                    renderCurrentScreen()
+                } else {
+                    enableMonitoringWithPermissionCheck()
+                }
             }, matchParentParams(top = 8)
         )
         content.addView(
@@ -183,11 +240,7 @@ class MainActivity : Activity() {
         )
         content.addView(
             capsuleButton("Открыть доступ к режиму Не беспокоить") {
-                runCatching {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                }.onFailure {
-                    Toast.makeText(this, "Не удалось открыть системные настройки", Toast.LENGTH_SHORT).show()
-                }
+                openNotificationPolicySettings()
             }, matchParentParams(top = 10)
         )
 
@@ -244,14 +297,51 @@ class MainActivity : Activity() {
         addSpace(content, 18)
         content.addView(
             capsuleButton("Сохранить и включить мониторинг") {
-                PhoneStateCoordinator.startMonitoring(this)
-                screen = Screen.HOME
-                renderCurrentScreen()
-                Toast.makeText(this, "Настройки сохранены, мониторинг включён", Toast.LENGTH_SHORT).show()
+                enableMonitoringWithPermissionCheck()
             }, matchParentParams(top = 8)
         )
         addSpace(content, 24)
         setPage(content)
+    }
+
+    private fun enableMonitoringWithPermissionCheck() {
+        if (PhoneAudioController.hasNotificationPolicyAccess(this) ||
+            !PhoneAudioController.profilesNeedNotificationPolicyAccess(this)
+        ) {
+            startMonitoringNow()
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Нужен доступ к режимам звука")
+            .setMessage(
+                "Для автоматического переключения «Вибрация» и «Без звука» Android требует отдельный доступ к режиму «Не беспокоить». Откройте системные настройки и разрешите Auto Sound Watch."
+            )
+            .setPositiveButton("Открыть настройки") { _, _ ->
+                pendingMonitoringEnable = true
+                openNotificationPolicySettings()
+            }
+            .setNegativeButton("Продолжить без доступа") { _, _ -> startMonitoringNow() }
+            .setNeutralButton("Отмена", null)
+            .show()
+    }
+
+    private fun startMonitoringNow() {
+        PhoneStateCoordinator.startMonitoring(this)
+        screen = Screen.HOME
+        renderCurrentScreen()
+        Toast.makeText(this, "Мониторинг включён", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openNotificationPolicySettings() {
+        openedDndSettings = true
+        runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+        }.onFailure {
+            openedDndSettings = false
+            pendingMonitoringEnable = false
+            Toast.makeText(this, "Не удалось открыть настройки доступа. Проверьте раздел «Не беспокоить» вручную.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun showAudioControls() {
@@ -504,6 +594,7 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val CONNECTION_REFRESH_INTERVAL_MS = 6_000L
         private val DEEP_BLUE = 0xFF09141A.toInt()
         private val TEAL = 0xFF5EEAD4.toInt()
         private val MUTED = 0xFFB0BEC5.toInt()

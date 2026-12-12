@@ -4,6 +4,9 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.util.Log
+import com.google.android.gms.wearable.Node
+import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 
 object WatchPrefs {
@@ -17,6 +20,7 @@ object WatchPrefs {
     const val STATE_ON_WRIST = "ON_WRIST"
     const val STATE_OFF_WRIST = "OFF_WRIST"
     const val PATH_WATCH_STATE = "/watch_state"
+    const val PATH_WATCH_STATE_SNAPSHOT = "/watch_state_snapshot"
     const val PATH_MONITORING = "/monitoring"
     const val ACTION_UI_UPDATE = "com.custom.autosoundwatch.WATCH_STATE_CHANGED"
 
@@ -36,6 +40,8 @@ object WatchPrefs {
 }
 
 object WatchAudioController {
+    private const val TAG = "AutoSoundWatch"
+
     fun hasNotificationPolicyAccess(context: Context): Boolean {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         return manager.isNotificationPolicyAccessGranted
@@ -61,42 +67,66 @@ object WatchAudioController {
             if (hasNotificationPolicyAccess(context) || target == AudioManager.RINGER_MODE_NORMAL) {
                 audio.ringerMode = target
             }
-        } catch (_: SecurityException) {
-            // Ringer mode cannot be changed until the user grants notification-policy access.
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Could not apply watch ringer mode; DND access may be missing", error)
         }
     }
 }
 
 object WatchWearMessenger {
+    private const val TAG = "AutoSoundWatch"
+
+    /** Persists the latest state and sends the required /watch_state message as a fast path. */
     fun sendState(context: Context, value: String) {
-        runCatching {
-            Wearable.getNodeClient(context).connectedNodes
-                .addOnSuccessListener { nodes ->
-                    val client = Wearable.getMessageClient(context)
-                    nodes.forEach { node ->
-                        client.sendMessage(
-                            node.id,
-                            WatchPrefs.PATH_WATCH_STATE,
-                            value.toByteArray(Charsets.UTF_8)
-                        )
-                    }
-                }
-        }
+        saveStateSnapshot(context, value)
+        sendToConnectedNodes(context, WatchPrefs.PATH_WATCH_STATE, value)
     }
 
     fun sendToPhone(context: Context, path: String, value: String) {
-        sendStateOnPath(context, path, value)
+        sendToConnectedNodes(context, path, value)
     }
 
-    private fun sendStateOnPath(context: Context, path: String, value: String) {
+    fun sendToNode(context: Context, node: Node, path: String, value: String) {
+        runCatching {
+            Wearable.getMessageClient(context).sendMessage(
+                node.id,
+                path,
+                value.toByteArray(Charsets.UTF_8)
+            ).addOnFailureListener { error ->
+                Log.w(TAG, "Wear message failed ($path) for ${node.displayName}", error)
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Could not send Wear message ($path)", error)
+        }
+    }
+
+    private fun saveStateSnapshot(context: Context, value: String) {
+        runCatching {
+            val active = WatchPrefs.preferences(context)
+                .getBoolean(WatchPrefs.KEY_MONITORING, false)
+            val request = PutDataMapRequest.create(WatchPrefs.PATH_WATCH_STATE_SNAPSHOT).apply {
+                dataMap.putString("state", value)
+                dataMap.putBoolean("monitoring", active)
+                dataMap.putLong("updated_at", System.currentTimeMillis())
+            }.asPutDataRequest().setUrgent()
+            Wearable.getDataClient(context).putDataItem(request)
+                .addOnFailureListener { error -> Log.w(TAG, "Could not persist watch state", error) }
+        }.onFailure { error ->
+            Log.w(TAG, "Could not create watch state snapshot", error)
+        }
+    }
+
+    private fun sendToConnectedNodes(context: Context, path: String, value: String) {
         runCatching {
             Wearable.getNodeClient(context).connectedNodes
                 .addOnSuccessListener { nodes ->
-                    val client = Wearable.getMessageClient(context)
-                    nodes.forEach { node ->
-                        client.sendMessage(node.id, path, value.toByteArray(Charsets.UTF_8))
-                    }
+                    nodes.forEach { node -> sendToNode(context, node, path, value) }
                 }
+                .addOnFailureListener { error ->
+                    Log.w(TAG, "Could not query peers for $path", error)
+                }
+        }.onFailure { error ->
+            Log.w(TAG, "Wearable services are unavailable for $path", error)
         }
     }
 }

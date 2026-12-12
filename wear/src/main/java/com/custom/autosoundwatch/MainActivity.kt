@@ -2,6 +2,7 @@ package com.custom.autosoundwatch
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -29,6 +30,7 @@ class MainActivity : Activity() {
 
     private var screen = Screen.HOME
     private var isReceiverRegistered = false
+    private var openedDndSettings = false
 
     private val uiReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -65,6 +67,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (openedDndSettings && WatchAudioController.hasNotificationPolicyAccess(this)) {
+            WatchAudioController.applyForState(this, WatchPrefs.currentState(this))
+        }
+        openedDndSettings = false
         if (screen == Screen.SOUND) renderCurrentScreen()
     }
 
@@ -180,13 +186,15 @@ class MainActivity : Activity() {
                 bold = true
             )
         )
+        if (!access) {
+            addSpace(content, 4)
+            content.addView(
+                textView("Выбор сохранится, но Android не применит режим тишины без этого доступа.", 10f, MUTED)
+            )
+        }
         content.addView(
             capsuleButton("Выдать доступ к Не беспокоить") {
-                runCatching {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                }.onFailure {
-                    Toast.makeText(this, "Не удалось открыть системные настройки", Toast.LENGTH_SHORT).show()
-                }
+                openNotificationPolicySettings()
             }, matchParentParams(top = 7)
         )
         addSpace(content, 14)
@@ -215,8 +223,34 @@ class MainActivity : Activity() {
                         WatchAudioController.applyForState(this, state)
                     }
                     renderCurrentScreen()
+                    if (mode != WatchPrefs.MODE_NORMAL &&
+                        !WatchAudioController.hasNotificationPolicyAccess(this)
+                    ) {
+                        showDndPermissionDialog()
+                    }
                 }, matchParentParams(top = 6)
             )
+        }
+    }
+
+    private fun showDndPermissionDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Нужен доступ к режиму тишины")
+            .setMessage(
+                "Чтобы часы могли переключаться на вибрацию или беззвучный режим, Android требует отдельный доступ к «Не беспокоить»."
+            )
+            .setPositiveButton("Открыть настройки") { _, _ -> openNotificationPolicySettings() }
+            .setNegativeButton("Позже", null)
+            .show()
+    }
+
+    private fun openNotificationPolicySettings() {
+        openedDndSettings = true
+        runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+        }.onFailure {
+            openedDndSettings = false
+            Toast.makeText(this, "Откройте настройки «Не беспокоить» вручную", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -262,6 +296,7 @@ class MainActivity : Activity() {
         WatchPrefs.preferences(this).edit()
             .putBoolean(WatchPrefs.KEY_MONITORING, false)
             .apply()
+        WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
         stopService(Intent(this, WearMonitorService::class.java))
         renderCurrentScreen()
     }

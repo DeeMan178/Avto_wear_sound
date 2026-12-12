@@ -21,11 +21,15 @@ class WearMonitorService : Service(), SensorEventListener {
     private lateinit var sensorManager: SensorManager
     private var offBodySensor: Sensor? = null
     private var hasReceivedSensorReading = false
+    private var foregroundStarted = false
+    private var listenerRegistered = false
 
     override fun onCreate() {
         super.onCreate()
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
-        offBodySensor = sensorManager.getDefaultSensor(Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT)
+        offBodySensor = runCatching {
+            sensorManager.getDefaultSensor(Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT)
+        }.getOrNull()
         createNotificationChannel()
     }
 
@@ -44,18 +48,21 @@ class WearMonitorService : Service(), SensorEventListener {
         }
 
         try {
-            val notification = buildNotification()
-            if (Build.VERSION.SDK_INT >= 34) {
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
-                )
-            } else {
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+            if (!foregroundStarted) {
+                val notification = buildNotification()
+                if (Build.VERSION.SDK_INT >= 34) {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
+                    )
+                } else {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+                }
+                foregroundStarted = true
             }
-        } catch (_: SecurityException) {
+        } catch (error: RuntimeException) {
             prefs.edit().putBoolean(WatchPrefs.KEY_MONITORING, false).apply()
             WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "PERMISSION_REQUIRED")
             stopSelf(startId)
@@ -63,16 +70,27 @@ class WearMonitorService : Service(), SensorEventListener {
         }
 
         WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "MONITORING_STARTED")
+        WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
         val sensor = offBodySensor
         if (sensor == null) {
             prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false).apply()
+            WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "SENSOR_UNAVAILABLE")
             WatchPrefs.notifyUi(this)
-        } else {
-            prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, true).apply()
+        } else if (!listenerRegistered) {
             try {
                 // The first low-latency sample is the immediate on-start wrist-state check.
-                sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST)
-            } catch (_: SecurityException) {
+                listenerRegistered = sensorManager.registerListener(
+                    this,
+                    sensor,
+                    SensorManager.SENSOR_DELAY_FASTEST
+                )
+                if (!listenerRegistered) {
+                    prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false).apply()
+                    WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "SENSOR_UNAVAILABLE")
+                } else {
+                    prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, true).apply()
+                }
+            } catch (error: RuntimeException) {
                 prefs.edit()
                     .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
                     .putBoolean(WatchPrefs.KEY_MONITORING, false)
@@ -82,6 +100,7 @@ class WearMonitorService : Service(), SensorEventListener {
                 return START_NOT_STICKY
             }
         }
+        WatchPrefs.notifyUi(this)
         return START_STICKY
     }
 
@@ -111,6 +130,7 @@ class WearMonitorService : Service(), SensorEventListener {
             .putBoolean(WatchPrefs.KEY_MONITORING, false)
             .apply()
         if (wasMonitoring) {
+            WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
             WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "MONITORING_STOPPED")
         }
         WatchPrefs.notifyUi(this)

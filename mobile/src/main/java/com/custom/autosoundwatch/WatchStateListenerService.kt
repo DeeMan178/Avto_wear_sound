@@ -1,5 +1,9 @@
 package com.custom.autosoundwatch
 
+import android.util.Log
+import com.google.android.gms.wearable.DataEvent
+import com.google.android.gms.wearable.DataEventBuffer
+import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.WearableListenerService
@@ -14,13 +18,29 @@ class WatchStateListenerService : WearableListenerService() {
 
                 "MONITORING_STARTED" -> PhoneStateCoordinator.markWatchRunning(this)
                 "MONITORING_STOPPED" -> PhoneStateCoordinator.handleWatchStopped(this)
-                "PERMISSION_REQUIRED" -> {
-                    PhonePrefs.preferences(this).edit()
-                        .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-                        .apply()
-                    PhonePrefs.notifyUi(this)
-                }
+                "WATCH_IDLE" -> PhoneStateCoordinator.markWatchIdle(this)
+                "SENSOR_UNAVAILABLE" -> PhoneStateCoordinator.markWatchIssue(this, "sensor")
+                "PERMISSION_REQUIRED" -> PhoneStateCoordinator.markWatchIssue(this, "permission")
             }
+        }
+    }
+
+    override fun onDataChanged(dataEvents: DataEventBuffer) {
+        try {
+            for (event in dataEvents) {
+                if (event.type != DataEvent.TYPE_CHANGED ||
+                    event.dataItem.uri.path != PhonePrefs.PATH_WATCH_STATE_SNAPSHOT
+                ) continue
+
+                val map = DataMapItem.fromDataItem(event.dataItem).dataMap
+                val state = map.getString("state") ?: continue
+                val monitoring = map.getBoolean("monitoring", false)
+                PhoneStateCoordinator.receiveWatchSnapshot(this, state, monitoring)
+            }
+        } catch (error: RuntimeException) {
+            Log.w("AutoSoundWatch", "Could not process watch state snapshot", error)
+        } finally {
+            dataEvents.release()
         }
     }
 
