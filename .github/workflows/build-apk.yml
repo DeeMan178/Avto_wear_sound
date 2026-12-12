@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -48,3 +48,31 @@ jobs:
           path: wear/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      # Actions artifacts are always downloaded as ZIP archives. Keep the latest
+      # APK files at stable raw-file URLs for direct installation/download.
+      - name: Publish direct APK files on the triggering branch
+        if: github.ref_type == 'branch'
+        run: |
+          mkdir -p direct-download
+          cp mobile/build/outputs/apk/debug/*.apk direct-download/mobile-debug.apk
+          cp wear/build/outputs/apk/debug/*.apk direct-download/wear-debug.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f direct-download/mobile-debug.apk direct-download/wear-debug.apk
+          if git diff --cached --quiet; then
+            echo "Direct APK files are already up to date."
+            exit 0
+          fi
+          git commit -m "Publish direct APK downloads"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Show direct APK links in the run summary
+        if: github.ref_type == 'branch'
+        run: |
+          {
+            echo "## Direct APK downloads"
+            echo
+            echo "- [Phone APK](https://github.com/${GITHUB_REPOSITORY}/raw/refs/heads/${GITHUB_REF_NAME}/direct-download/mobile-debug.apk)"
+            echo "- [Watch APK](https://github.com/${GITHUB_REPOSITORY}/raw/refs/heads/${GITHUB_REF_NAME}/direct-download/wear-debug.apk)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -22,7 +22,7 @@ Debug APK будут созданы в:
 - `mobile/build/outputs/apk/debug/mobile-debug.apk`
 - `wear/build/outputs/apk/debug/wear-debug.apk`
 
-Workflow [Build Debug APKs](.github/workflows/build-apk.yml) запускается на push в `main` и `arena/**`, а также вручную через `workflow_dispatch`. Он собирает оба APK на `ubuntu-latest` и публикует их отдельными GitHub Actions artifacts (`mobile-debug-apk`, `wear-debug-apk`). Подпись релизным ключом и GitHub Releases не используются.
+Workflow [Build Debug APKs](.github/workflows/build-apk.yml) запускается на push в `main` и `arena/**`, а также вручную через `workflow_dispatch`. Он собирает оба APK на `ubuntu-latest` и публикует их отдельными GitHub Actions artifacts (`mobile-debug-apk`, `wear-debug-apk`). Дополнительно workflow обновляет `direct-download/mobile-debug.apk` и `direct-download/wear-debug.apk` в ветке запуска: эти raw-ссылки скачивают непосредственно `.apk`, без ZIP. GitHub Actions artifacts остаются как резервные архивы. Подпись релизным ключом и GitHub Releases не используются.
 
 ## Первичная настройка устройств
 
