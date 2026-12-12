@@ -1,0 +1,50 @@
+name: Build Debug APKs
+
+on:
+  push:
+    # Build every main push and also validate the active Arena work branch.
+    branches:
+      - main
+      - "arena/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android debug APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle and cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build phone and watch debug APKs
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :mobile:assembleDebug :wear:assembleDebug
+
+      - name: Upload phone APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-debug-apk
+          path: mobile/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload watch APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: wear-debug-apk
+          path: wear/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

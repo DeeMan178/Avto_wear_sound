@@ -1,0 +1,312 @@
+package com.custom.autosoundwatch
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import com.google.android.gms.wearable.Node
+import com.google.android.gms.wearable.Wearable
+
+object PhonePrefs {
+    const val FILE = "auto_sound_watch_settings"
+
+    const val KEY_MONITORING = "monitoring_enabled"
+    const val KEY_WATCH_CONNECTED = "watch_connected"
+    const val KEY_WATCH_RUNNING = "watch_monitor_running"
+    const val KEY_WATCH_STATE = "watch_state"
+    const val KEY_APPLIED_STATE = "applied_state"
+
+    const val KEY_RING_ON = "phone_ring_on_wrist"
+    const val KEY_NOTIFICATION_ON = "phone_notification_on_wrist"
+    const val KEY_RING_OFF = "phone_ring_off_wrist"
+    const val KEY_NOTIFICATION_OFF = "phone_notification_off_wrist"
+    const val KEY_DELAY_SECONDS = "switch_delay_seconds"
+    const val KEY_VIBRATE_AT_ZERO = "vibrate_at_zero"
+    const val KEY_RESTORE_ON_DISCONNECT = "restore_on_disconnect"
+
+    const val KEY_ORIGINAL_SAVED = "original_sound_saved"
+    const val KEY_ORIGINAL_RING = "original_ring_volume"
+    const val KEY_ORIGINAL_NOTIFICATION = "original_notification_volume"
+    const val KEY_ORIGINAL_MEDIA = "original_media_volume"
+    const val KEY_ORIGINAL_RINGER_MODE = "original_ringer_mode"
+
+    const val STATE_ON_WRIST = "ON_WRIST"
+    const val STATE_OFF_WRIST = "OFF_WRIST"
+    const val PATH_WATCH_STATE = "/watch_state"
+    const val PATH_MONITORING = "/monitoring"
+    const val ACTION_UI_UPDATE = "com.custom.autosoundwatch.STATE_CHANGED"
+
+    fun preferences(context: Context) =
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    fun defaultState(context: Context): String =
+        preferences(context).getString(KEY_WATCH_STATE, STATE_ON_WRIST) ?: STATE_ON_WRIST
+
+    fun notifyUi(context: Context) {
+        context.sendBroadcast(Intent(ACTION_UI_UPDATE).setPackage(context.packageName))
+    }
+}
+
+object PhoneAudioController {
+    fun hasNotificationPolicyAccess(context: Context): Boolean {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return manager.isNotificationPolicyAccessGranted
+    }
+
+    fun captureOriginalIfNeeded(context: Context) {
+        val prefs = PhonePrefs.preferences(context)
+        if (prefs.getBoolean(PhonePrefs.KEY_ORIGINAL_SAVED, false)) return
+
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        prefs.edit()
+            .putInt(PhonePrefs.KEY_ORIGINAL_RING, audio.getStreamVolume(AudioManager.STREAM_RING))
+            .putInt(
+                PhonePrefs.KEY_ORIGINAL_NOTIFICATION,
+                audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+            )
+            .putInt(PhonePrefs.KEY_ORIGINAL_MEDIA, audio.getStreamVolume(AudioManager.STREAM_MUSIC))
+            .putInt(PhonePrefs.KEY_ORIGINAL_RINGER_MODE, audio.ringerMode)
+            .putBoolean(PhonePrefs.KEY_ORIGINAL_SAVED, true)
+            .apply()
+    }
+
+    fun applyProfile(context: Context, state: String) {
+        val prefs = PhonePrefs.preferences(context)
+        val onWrist = state == PhonePrefs.STATE_ON_WRIST
+        val ringPercent = prefs.getInt(
+            if (onWrist) PhonePrefs.KEY_RING_ON else PhonePrefs.KEY_RING_OFF,
+            if (onWrist) 0 else 80
+        ).coerceIn(0, 100)
+        val notificationPercent = prefs.getInt(
+            if (onWrist) PhonePrefs.KEY_NOTIFICATION_ON else PhonePrefs.KEY_NOTIFICATION_OFF,
+            if (onWrist) 0 else 80
+        ).coerceIn(0, 100)
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+        setPercent(audio, AudioManager.STREAM_RING, ringPercent)
+        setPercent(audio, AudioManager.STREAM_NOTIFICATION, notificationPercent)
+
+        val requestedMode = when {
+            ringPercent > 0 -> AudioManager.RINGER_MODE_NORMAL
+            prefs.getBoolean(PhonePrefs.KEY_VIBRATE_AT_ZERO, true) -> AudioManager.RINGER_MODE_VIBRATE
+            else -> AudioManager.RINGER_MODE_SILENT
+        }
+        try {
+            if (hasNotificationPolicyAccess(context) || requestedMode == AudioManager.RINGER_MODE_NORMAL) {
+                audio.ringerMode = requestedMode
+            }
+        } catch (_: SecurityException) {
+            // The profile volumes are still applied. Ringer-mode changes require DND access.
+        }
+    }
+
+    fun restoreOriginal(context: Context) {
+        val prefs = PhonePrefs.preferences(context)
+        if (!prefs.getBoolean(PhonePrefs.KEY_ORIGINAL_SAVED, false)) return
+
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        setVolumeIndex(audio, AudioManager.STREAM_RING, prefs.getInt(PhonePrefs.KEY_ORIGINAL_RING, 0))
+        setVolumeIndex(
+            audio,
+            AudioManager.STREAM_NOTIFICATION,
+            prefs.getInt(PhonePrefs.KEY_ORIGINAL_NOTIFICATION, 0)
+        )
+        setVolumeIndex(audio, AudioManager.STREAM_MUSIC, prefs.getInt(PhonePrefs.KEY_ORIGINAL_MEDIA, 0))
+        try {
+            val mode = prefs.getInt(
+                PhonePrefs.KEY_ORIGINAL_RINGER_MODE,
+                AudioManager.RINGER_MODE_NORMAL
+            )
+            if (hasNotificationPolicyAccess(context) || mode == AudioManager.RINGER_MODE_NORMAL) {
+                audio.ringerMode = mode
+            }
+        } catch (_: SecurityException) {
+            // Restoring stream volumes remains useful even without notification-policy access.
+        }
+
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_ORIGINAL_SAVED, false)
+            .remove(PhonePrefs.KEY_APPLIED_STATE)
+            .apply()
+    }
+
+    fun streamPercent(context: Context, stream: Int): Int {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val max = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+        return (audio.getStreamVolume(stream) * 100f / max).toInt().coerceIn(0, 100)
+    }
+
+    fun setStreamPercent(context: Context, stream: Int, percent: Int) {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        setPercent(audio, stream, percent.coerceIn(0, 100))
+    }
+
+    private fun setPercent(audio: AudioManager, stream: Int, percent: Int) {
+        val max = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val index = ((percent.coerceIn(0, 100) / 100f) * max).toInt().coerceIn(0, max)
+        setVolumeIndex(audio, stream, index)
+    }
+
+    private fun setVolumeIndex(audio: AudioManager, stream: Int, index: Int) {
+        val max = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+        audio.setStreamVolume(stream, index.coerceIn(0, max), 0)
+    }
+}
+
+object PhoneWearMessenger {
+    fun sendMonitoring(context: Context, enabled: Boolean) {
+        sendToConnectedNodes(
+            context,
+            PhonePrefs.PATH_MONITORING,
+            if (enabled) "START" else "STOP"
+        )
+    }
+
+    fun sendToNode(context: Context, node: Node, path: String, payload: String) {
+        runCatching {
+            Wearable.getMessageClient(context).sendMessage(
+                node.id,
+                path,
+                payload.toByteArray(Charsets.UTF_8)
+            )
+        }
+    }
+
+    private fun sendToConnectedNodes(context: Context, path: String, payload: String) {
+        runCatching {
+            Wearable.getNodeClient(context).connectedNodes
+                .addOnSuccessListener { nodes ->
+                    nodes.forEach { node -> sendToNode(context, node, path, payload) }
+                }
+        }
+    }
+}
+
+object PhoneStateCoordinator {
+    private val handler = Handler(Looper.getMainLooper())
+    private var pendingTask: Runnable? = null
+
+    fun startMonitoring(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        cancelPending()
+        PhoneAudioController.captureOriginalIfNeeded(appContext)
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_MONITORING, true)
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .apply()
+
+        val currentState = PhonePrefs.defaultState(appContext)
+        PhoneAudioController.applyProfile(appContext, currentState)
+        prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, currentState).apply()
+        PhoneWearMessenger.sendMonitoring(appContext, true)
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun stopMonitoring(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        cancelPending()
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_MONITORING, false)
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .apply()
+        PhoneWearMessenger.sendMonitoring(appContext, false)
+        if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
+            PhoneAudioController.restoreOriginal(appContext)
+        }
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun receiveWatchState(context: Context, state: String) {
+        if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        prefs.edit()
+            .putString(PhonePrefs.KEY_WATCH_STATE, state)
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
+            .apply()
+
+        if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) {
+            val appliedState = prefs.getString(PhonePrefs.KEY_APPLIED_STATE, null)
+            if (state == appliedState) {
+                cancelPending()
+            } else {
+                cancelPending()
+                val delayMillis = prefs.getInt(PhonePrefs.KEY_DELAY_SECONDS, 3)
+                    .coerceIn(0, 300) * 1_000L
+                val task = Runnable {
+                    val latest = PhonePrefs.preferences(appContext)
+                    if (latest.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
+                        latest.getString(PhonePrefs.KEY_WATCH_STATE, null) == state &&
+                        latest.getString(PhonePrefs.KEY_APPLIED_STATE, null) != state
+                    ) {
+                        PhoneAudioController.captureOriginalIfNeeded(appContext)
+                        PhoneAudioController.applyProfile(appContext, state)
+                        latest.edit().putString(PhonePrefs.KEY_APPLIED_STATE, state).apply()
+                    }
+                    pendingTask = null
+                    PhonePrefs.notifyUi(appContext)
+                }
+                pendingTask = task
+                if (delayMillis == 0L) task.run() else handler.postDelayed(task, delayMillis)
+            }
+        }
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun handlePeerConnected(context: Context, node: Node) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, true).apply()
+        if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) {
+            PhoneWearMessenger.sendToNode(appContext, node, PhonePrefs.PATH_MONITORING, "START")
+        }
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun handlePeerDisconnected(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        cancelPending()
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, false)
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .apply()
+        if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
+            prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)
+        ) {
+            PhoneAudioController.restoreOriginal(appContext)
+        }
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun handleWatchStopped(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        cancelPending()
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .putBoolean(PhonePrefs.KEY_MONITORING, false)
+            .apply()
+        if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
+            PhoneAudioController.restoreOriginal(appContext)
+        }
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun markWatchRunning(context: Context) {
+        val appContext = context.applicationContext
+        PhonePrefs.preferences(appContext).edit()
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
+            .apply()
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun cancelPending() {
+        pendingTask?.let(handler::removeCallbacks)
+        pendingTask = null
+    }
+}
