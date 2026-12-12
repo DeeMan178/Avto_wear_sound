@@ -33,7 +33,7 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon :mobile:assembleDebug :wear:assembleDebug
 
-      - name: Upload phone APK
+      - name: Upload phone APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: mobile-debug-apk
@@ -41,7 +41,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload watch APK
+      - name: Upload watch APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: wear-debug-apk
@@ -49,30 +49,70 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Actions artifacts are always downloaded as ZIP archives. Keep the latest
-      # APK files at stable raw-file URLs for direct installation/download.
-      - name: Publish direct APK files on the triggering branch
-        if: github.ref_type == 'branch'
+      - name: Prepare APK release assets
+        shell: bash
         run: |
-          mkdir -p direct-download
-          cp mobile/build/outputs/apk/debug/*.apk direct-download/mobile-debug.apk
-          cp wear/build/outputs/apk/debug/*.apk direct-download/wear-debug.apk
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f direct-download/mobile-debug.apk direct-download/wear-debug.apk
-          if git diff --cached --quiet; then
-            echo "Direct APK files are already up to date."
-            exit 0
+          set -euo pipefail
+          mkdir -p release-assets
+          mobile_apk="$(find mobile/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          wear_apk="$(find wear/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$mobile_apk" || { echo "Phone APK not found" >&2; exit 1; }
+          test -n "$wear_apk" || { echo "Watch APK not found" >&2; exit 1; }
+          cp "$mobile_apk" release-assets/mobile-debug.apk
+          cp "$wear_apk" release-assets/wear-debug.apk
+          ls -lh release-assets
+
+      - name: Publish APKs as a GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag="debug-build-${GITHUB_RUN_ID}"
+          short_sha="${GITHUB_SHA::7}"
+          release_title="Auto Sound Watch debug build #${GITHUB_RUN_NUMBER} (${short_sha})"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          release_notes=$(cat <<EOF
+          Automated Android Debug APKs for this workflow run. These builds do not use a release signing key.
+
+          Source commit: ${GITHUB_SHA}
+          Source ref: ${GITHUB_REF}
+          Workflow run: ${run_url}
+
+          Install the phone and watch APKs from this same release.
+          EOF
+          )
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; replacing its APK assets for this run."
+            gh release upload "$release_tag" \
+              release-assets/mobile-debug.apk \
+              release-assets/wear-debug.apk \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$release_tag" \
+              release-assets/mobile-debug.apk \
+              release-assets/wear-debug.apk \
+              --target "$GITHUB_SHA" \
+              --title "$release_title" \
+              --notes "$release_notes" \
+              --prerelease \
+              --repo "$GITHUB_REPOSITORY"
           fi
-          git commit -m "Publish direct APK downloads"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Show direct APK links in the run summary
-        if: github.ref_type == 'branch'
+        shell: bash
         run: |
+          release_tag="debug-build-${GITHUB_RUN_ID}"
+          release_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
+          page_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${release_tag}"
           {
             echo "## Direct APK downloads"
             echo
-            echo "- [Phone APK](https://github.com/${GITHUB_REPOSITORY}/raw/refs/heads/${GITHUB_REF_NAME}/direct-download/mobile-debug.apk)"
-            echo "- [Watch APK](https://github.com/${GITHUB_REPOSITORY}/raw/refs/heads/${GITHUB_REF_NAME}/direct-download/wear-debug.apk)"
+            echo "- [Phone APK](${release_url}/mobile-debug.apk)"
+            echo "- [Watch APK](${release_url}/wear-debug.apk)"
+            echo "- [View this release](${page_url})"
+            echo
+            echo "Install both APKs from this release. They are not committed to the source branch."
           } >> "$GITHUB_STEP_SUMMARY"

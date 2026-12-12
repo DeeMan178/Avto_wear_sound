@@ -22,11 +22,11 @@ Debug APK будут созданы в:
 - `mobile/build/outputs/apk/debug/mobile-debug.apk`
 - `wear/build/outputs/apk/debug/wear-debug.apk`
 
-Workflow [Build Debug APKs](.github/workflows/build-apk.yml) запускается на push в `main` и `arena/**`, а также вручную через `workflow_dispatch`. Он собирает оба APK на `ubuntu-latest` и публикует их отдельными GitHub Actions artifacts (`mobile-debug-apk`, `wear-debug-apk`). Дополнительно workflow обновляет `direct-download/mobile-debug.apk` и `direct-download/wear-debug.apk` в ветке запуска: эти raw-ссылки скачивают непосредственно `.apk`, без ZIP. GitHub Actions artifacts остаются как резервные архивы. Подпись релизным ключом и GitHub Releases не используются.
+Workflow [Build Debug APKs](.github/workflows/build-apk.yml) запускается на push в `main` и `arena/**`, а также вручную через `workflow_dispatch`. Он собирает оба APK на `ubuntu-latest`, публикует отдельные GitHub Actions artifacts (`mobile-debug-apk`, `wear-debug-apk`, срок хранения — 14 дней) и создаёт GitHub prerelease для каждого запуска с файлами `mobile-debug.apk` и `wear-debug.apk`. Ссылки на сами APK (не ZIP) и страницу релиза появляются в summary соответствующего Actions run. Бинарники не добавляются в ветку исходников; APK — Debug-сборки без ключа релизной подписи.
 
 ## Первичная настройка устройств
 
-1. Установите `mobile-debug.apk` на смартфон и `wear-debug.apk` на часы **из одного и того же Actions run**: Debug-сертификат CI может меняться между запусками. Если ставите APK из нового запуска поверх старых, сначала удалите старые версии с обоих устройств.
+1. Установите `mobile-debug.apk` на смартфон и `wear-debug.apk` на часы **из одного и того же GitHub Release / Actions run**: Debug-сертификат CI может меняться между запусками. Если ставите APK из нового запуска поверх старых, сначала удалите старые версии с обоих устройств.
 2. Убедитесь, что устройства сопряжены в Galaxy Wearable и на обоих доступны Google Play Services.
 3. На часах нажмите «Запустить» и разрешите доступ к датчикам тела и уведомлениям. Для режимов «Вибрация» / «Без звука» выдайте доступ «Не беспокоить» отдельно на часах и телефоне. Это специальный системный доступ: приложение покажет пояснение и откроет настройки, но подтвердить его нужно вручную.
 4. На телефоне задайте профили и задержку, затем включите мониторинг. Экран телефона перепроверяет соединение и позволяет повторить синхронизацию; последнее состояние часов также догоняет телефон после краткого обрыва связи.
