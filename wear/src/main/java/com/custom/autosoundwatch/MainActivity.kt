@@ -1,6 +1,5 @@
 package com.custom.autosoundwatch
 
-import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
@@ -11,11 +10,13 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.net.Uri
 import android.provider.Settings
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -25,17 +26,16 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-    private enum class Screen { HOME, SOUND }
-
-    private var screen = Screen.HOME
     private var isReceiverRegistered = false
-    private var openedDndSettings = false
+    private var openedAppSettingsForStart = false
+    private var pageScrollView: ScrollView? = null
 
     private val uiReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            renderCurrentScreen()
+            renderHome()
         }
     }
 
@@ -43,7 +43,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = DEEP_BLUE
         window.navigationBarColor = DEEP_BLUE
-        renderCurrentScreen()
+        renderHome()
     }
 
     override fun onStart() {
@@ -68,11 +68,34 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (openedDndSettings && WatchAudioController.hasNotificationPolicyAccess(this)) {
-            WatchAudioController.applyForState(this, WatchPrefs.currentState(this))
+        if (openedAppSettingsForStart) {
+            openedAppSettingsForStart = false
+            if (WearSensorPermissions.hasSensorAccess(this)) {
+                requestNotificationPermissionOrStart()
+                return
+            }
         }
-        openedDndSettings = false
-        if (screen == Screen.SOUND) renderCurrentScreen()
+        renderHome()
+    }
+
+    override fun onDestroy() {
+        pageScrollView = null
+        super.onDestroy()
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_SCROLL &&
+            event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)
+        ) {
+            val axis = event.getAxisValue(MotionEvent.AXIS_SCROLL)
+                .takeIf { it != 0f }
+                ?: event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            if (axis != 0f) {
+                pageScrollView?.smoothScrollBy(0, (-axis * dp(34)).roundToInt())
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
     }
 
     override fun onRequestPermissionsResult(
@@ -81,105 +104,119 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_MONITOR_PERMISSIONS) return
-        val bodyPermissionGranted = Build.VERSION.SDK_INT < 23 ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) ==
-            PackageManager.PERMISSION_GRANTED
-        if (bodyPermissionGranted) {
-            startMonitorService()
-        } else {
-            AlertDialog.Builder(this)
-                .setTitle("Нет доступа к датчику")
-                .setMessage(
-                    "Откройте настройки Auto Sound Watch именно на часах: Приложения → Auto Sound Watch → Разрешения → «Датчики тела / Sensors». Этот доступ нельзя выдать из приложения телефона."
-                )
-                .setPositiveButton("Открыть настройки приложения") { _, _ -> openAppDetailsSettings() }
-                .setNegativeButton("Позже", null)
-                .show()
+        when (requestCode) {
+            REQUEST_SENSOR_PERMISSION -> {
+                if (WearSensorPermissions.hasSensorAccess(this)) {
+                    requestNotificationPermissionOrStart()
+                } else {
+                    WatchPrefs.preferences(this).edit()
+                        .putBoolean(WatchPrefs.KEY_MONITORING, false)
+                        .apply()
+                    WatchWearMessenger.sendToPhone(
+                        this,
+                        WatchPrefs.PATH_WATCH_STATE,
+                        "PERMISSION_REQUIRED"
+                    )
+                    renderHome()
+                    showSensorPermissionDeniedDialog()
+                }
+            }
+
+            REQUEST_NOTIFICATION_PERMISSION -> {
+                if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(
+                        this,
+                        "Уведомление отключено; мониторинг всё равно будет запущен.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                startMonitorService()
+            }
         }
     }
 
-    private fun renderCurrentScreen() {
-        when (screen) {
-            Screen.HOME -> showHome()
-            Screen.SOUND -> showSoundSettings()
-        }
-    }
-
-    private fun showHome() {
-        screen = Screen.HOME
+    private fun renderHome() {
         val content = newPage()
         addHeader(content)
         addSpace(content, 12)
 
         val prefs = WatchPrefs.preferences(this)
-        val enabled = prefs.getBoolean(WatchPrefs.KEY_MONITORING, false)
-        val state = WatchPrefs.currentState(this)
+        val monitoring = prefs.getBoolean(WatchPrefs.KEY_MONITORING, false)
         val sensorAvailable = prefs.getBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
-        val bodyPermissionGranted = hasBodySensorPermission()
+        val sensorPermissionGranted = WearSensorPermissions.hasSensorAccess(this)
+        val state = WatchPrefs.currentState(this)
 
         content.addView(
             textView(
-                if (enabled) "Автоматизация включена" else "Автоматизация выключена",
-                15f,
-                if (enabled) TEAL else MUTED,
+                if (monitoring) "Мониторинг включён" else "Мониторинг выключен",
+                16f,
+                if (monitoring) TEAL else MUTED,
                 bold = true
             )
         )
-        addSpace(content, 5)
-        content.addView(
-            textView(
-                if (state == WatchPrefs.STATE_ON_WRIST) "Часы на руке" else "Часы сняты",
-                17f,
-                Color.WHITE,
-                bold = true
-            )
-        )
-        if (enabled) {
-            addSpace(content, 6)
+
+        if (monitoring) {
+            addSpace(content, 5)
             content.addView(
                 textView(
-                    if (sensorAvailable) "Датчик положения активен" else "Датчик проверяется или недоступен",
+                    if (state == WatchPrefs.STATE_ON_WRIST) "Состояние: часы на руке" else "Состояние: часы сняты",
+                    14f,
+                    Color.WHITE,
+                    bold = true
+                )
+            )
+            addSpace(content, 4)
+            content.addView(
+                textView(
+                    if (sensorAvailable) "Датчик положения активен" else "Проверяю датчик положения…",
                     11f,
                     if (sensorAvailable) TEAL else MUTED
                 )
             )
-        }
-        if (!bodyPermissionGranted) {
-            addSpace(content, 8)
+        } else {
+            addSpace(content, 5)
             content.addView(
                 textView(
-                    "Разрешение нужно запросить в Auto Sound Watch на часах. Если запрос уже отклонён, откройте настройки приложения и разрешите «Датчики тела / Sensors».",
-                    10f,
-                    MUTED
+                    "Запустите мониторинг на часах. Они будут только отправлять телефону состояние «на руке / сняты».",
+                    12f,
+                    Color.WHITE
                 )
             )
+        }
+
+        addSpace(content, 12)
+        if (!sensorPermissionGranted) {
             content.addView(
-                capsuleButton("Запросить доступ к датчику") { requestPermissionsAndStart() },
-                matchParentParams(top = 6)
+                textView(sensorPermissionExplanation(), 11f, MUTED)
             )
             content.addView(
-                capsuleButton("Настройки Auto Sound Watch") { openAppDetailsSettings() },
+                capsuleButton("Запросить доступ и запустить") { requestMonitoringStart() },
+                matchParentParams(top = 8)
+            )
+            content.addView(
+                capsuleButton("Настройки разрешений приложения") { openAppDetailsSettings() },
                 matchParentParams(top = 6)
+            )
+        } else {
+            content.addView(
+                capsuleButton(if (monitoring) "Остановить мониторинг" else "Запустить мониторинг") {
+                    if (monitoring) stopMonitoringFromWatchUi() else requestNotificationPermissionOrStart()
+                }, matchParentParams(top = 6)
             )
         }
 
         addSpace(content, 14)
         content.addView(
-            capsuleButton(if (enabled) "Остановить" else "Запустить") {
-                if (enabled) stopMonitorFromWatchUi() else requestPermissionsAndStart()
-            }, matchParentParams(top = 6)
+            textView(
+                "Звук и режим «Не беспокоить» на часах не меняются. Профиль звука применяется только на телефоне.",
+                11f,
+                MUTED
+            )
         )
-        content.addView(
-            capsuleButton("Звук устройства") {
-                screen = Screen.SOUND
-                renderCurrentScreen()
-            }, matchParentParams(top = 10)
-        )
-        addSpace(content, 13)
+        addSpace(content, 10)
         content.addView(
             textView(
-                "Снятие с руки определяется системным датчиком Wear OS. На телефоне можно настроить задержку переключения.",
+                "Если телефон ждёт мониторинг: установите обе APK из одного релиза, затем запустите мониторинг здесь. На телефоне отдельно разрешите «Не беспокоить», если нужно переключать беззвучный режим.",
                 11f,
                 MUTED
             )
@@ -187,178 +224,124 @@ class MainActivity : Activity() {
         setPage(content)
     }
 
-    private fun showSoundSettings() {
-        screen = Screen.SOUND
-        val content = newPage()
-        content.addView(
-            capsuleButton("‹   Звук устройства") {
-                screen = Screen.HOME
-                renderCurrentScreen()
-            }, matchParentParams(top = 0)
-        )
-        addSpace(content, 10)
-        content.addView(
-            textView("Выберите режим часов отдельно для каждого состояния.", 11f, MUTED)
-        )
-        addModeGroup(content, "Часы на руке", WatchPrefs.STATE_ON_WRIST)
-        addModeGroup(content, "Часы сняты", WatchPrefs.STATE_OFF_WRIST)
-
-        addSpace(content, 10)
-        val access = WatchAudioController.hasNotificationPolicyAccess(this)
-        content.addView(
-            textView(
-                "Доступ к Не беспокоить: ${if (access) "предоставлен" else "не предоставлен"}",
-                11f,
-                if (access) TEAL else MUTED,
-                bold = true
-            )
-        )
-        if (!access) {
-            addSpace(content, 4)
-            content.addView(
-                textView("Выбор сохранится, но Android не применит режим тишины без этого доступа.", 10f, MUTED)
-            )
+    private fun requestMonitoringStart() {
+        if (WearSensorPermissions.hasSensorAccess(this)) {
+            requestNotificationPermissionOrStart()
+            return
         }
-        content.addView(
-            capsuleButton("Выдать доступ к Не беспокоить") {
-                openNotificationPolicySettings()
-            }, matchParentParams(top = 7)
-        )
-        addSpace(content, 14)
-        setPage(content)
-    }
-
-    private fun addModeGroup(content: LinearLayout, title: String, state: String) {
-        addSpace(content, 13)
-        content.addView(textView(title, 13f, TEAL, bold = true))
-        val options = listOf(
-            WatchPrefs.MODE_NORMAL to "Со звуком",
-            WatchPrefs.MODE_VIBRATE to "Только вибрация",
-            WatchPrefs.MODE_SILENT to "Без звука и вибрации"
-        )
-        options.forEach { (mode, label) ->
-            val selected = WatchAudioController.selectedMode(this, state) == mode
-            content.addView(
-                capsuleButton(if (selected) "✓  $label" else label) {
-                    val key = if (state == WatchPrefs.STATE_ON_WRIST) {
-                        WatchPrefs.KEY_SOUND_ON_WRIST
-                    } else {
-                        WatchPrefs.KEY_SOUND_OFF_WRIST
-                    }
-                    WatchPrefs.preferences(this).edit().putString(key, mode).apply()
-                    if (WatchPrefs.currentState(this) == state) {
-                        WatchAudioController.applyForState(this, state)
-                    }
-                    renderCurrentScreen()
-                    if (mode != WatchPrefs.MODE_NORMAL &&
-                        !WatchAudioController.hasNotificationPolicyAccess(this)
-                    ) {
-                        showDndPermissionDialog()
-                    }
-                }, matchParentParams(top = 6)
-            )
-        }
-    }
-
-    private fun showDndPermissionDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Нужен доступ к режиму тишины")
-            .setMessage(
-                "Чтобы часы могли переключаться на вибрацию или беззвучный режим, Android требует отдельный доступ к «Не беспокоить»."
-            )
-            .setPositiveButton("Открыть настройки") { _, _ -> openNotificationPolicySettings() }
-            .setNegativeButton("Позже", null)
+            .setTitle("Разрешить обнаружение снятия с руки?")
+            .setMessage(sensorPermissionExplanation())
+            .setPositiveButton("Запросить доступ") { _, _ -> requestSensorPermission() }
+            .setNegativeButton("Отмена", null)
             .show()
     }
 
-    private fun openNotificationPolicySettings() {
-        openedDndSettings = true
-        val appSpecificIntent = Intent("android.settings.NOTIFICATION_POLICY_ACCESS_DETAIL_SETTINGS")
-            .putExtra("android.provider.extra.APP_PACKAGE", packageName)
-        val opened = runCatching { startActivity(appSpecificIntent) }.isSuccess ||
-            runCatching {
-                startActivity(
-                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-                        .putExtra("android.provider.extra.APP_PACKAGE", packageName)
-                )
-            }.isSuccess
-        if (!opened) {
-            openedDndSettings = false
-            Toast.makeText(this, "Откройте настройки «Не беспокоить» вручную", Toast.LENGTH_LONG).show()
+    private fun requestSensorPermission() {
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(WearSensorPermissions.sensorPermission()),
+            REQUEST_SENSOR_PERMISSION
+        )
+    }
+
+    private fun requestNotificationPermissionOrStart() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATION_PERMISSION
+            )
+        } else {
+            startMonitorService()
         }
     }
 
-    private fun hasBodySensorPermission(): Boolean =
-        Build.VERSION.SDK_INT < 23 ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) ==
-            PackageManager.PERMISSION_GRANTED
+    private fun showSensorPermissionDeniedDialog() {
+        val osHint = if (Build.VERSION.SDK_INT >= 36) {
+            "На Wear OS 6 старый пункт «Датчики тела / Sensors» заменён доступом к данным о здоровье (системное разрешение «Частота пульса»). Приложение не измеряет и не сохраняет пульс — оно использует только датчик «на руке / сняты»."
+        } else {
+            "Разрешение «Датчики тела / Sensors» нужно выдать на самих часах, приложению Auto Sound Watch."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Доступ не выдан")
+            .setMessage("$osHint Если системный запрос больше не появляется, откройте настройки разрешений приложения или повторите запрос.")
+            .setPositiveButton("Повторить запрос") { _, _ -> requestSensorPermission() }
+            .setNegativeButton("Настройки приложения") { _, _ -> openAppDetailsSettings() }
+            .setNeutralButton("Позже", null)
+            .show()
+    }
 
     private fun openAppDetailsSettings() {
-        runCatching {
+        openedAppSettingsForStart = true
+        val opened = runCatching {
             startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                     data = Uri.fromParts("package", packageName, null)
                 }
             )
-        }.onFailure {
-            Toast.makeText(this, "Откройте вручную настройки приложения на часах", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun requestPermissionsAndStart() {
-        val required = mutableListOf<String>()
-        if (!hasBodySensorPermission()) {
-            required += Manifest.permission.BODY_SENSORS
-        }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            required += Manifest.permission.POST_NOTIFICATIONS
-        }
-        if (required.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, required.toTypedArray(), REQUEST_MONITOR_PERMISSIONS)
-        } else {
-            startMonitorService()
+        }.isSuccess
+        if (!opened) {
+            openedAppSettingsForStart = false
+            Toast.makeText(
+                this,
+                "На Wear OS 6 ищите разрешение Auto Sound Watch в разделе «Здоровье».",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
     private fun startMonitorService() {
         WatchPrefs.preferences(this).edit()
             .putBoolean(WatchPrefs.KEY_MONITORING, true)
+            .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
             .apply()
         try {
             ContextCompat.startForegroundService(this, Intent(this, WearMonitorService::class.java))
-        } catch (_: RuntimeException) {
+        } catch (error: RuntimeException) {
             WatchPrefs.preferences(this).edit()
                 .putBoolean(WatchPrefs.KEY_MONITORING, false)
                 .apply()
-            Toast.makeText(this, "Не удалось запустить фоновый мониторинг", Toast.LENGTH_LONG).show()
+            val status = if (Build.VERSION.SDK_INT >= 31 &&
+                error.javaClass.simpleName == "ForegroundServiceStartNotAllowedException"
+            ) "START_FROM_WATCH" else "START_FAILED"
+            WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, status)
+            Toast.makeText(this, "Не удалось запустить мониторинг: ${error.message ?: "ошибка службы"}", Toast.LENGTH_LONG).show()
         }
-        screen = Screen.HOME
-        renderCurrentScreen()
+        renderHome()
     }
 
-    private fun stopMonitorFromWatchUi() {
+    private fun stopMonitoringFromWatchUi() {
         WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "MONITORING_STOPPED")
         WatchPrefs.preferences(this).edit()
             .putBoolean(WatchPrefs.KEY_MONITORING, false)
+            .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
             .apply()
         WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
         stopService(Intent(this, WearMonitorService::class.java))
-        renderCurrentScreen()
+        renderHome()
+    }
+
+    private fun sensorPermissionExplanation(): String = if (Build.VERSION.SDK_INT >= 36) {
+        "Wear OS 6 использует разрешение «Здоровье / Частота пульса» вместо старого пункта «Датчики тела». Auto Sound Watch не измеряет и не отправляет пульс: доступ нужен только для обнаружения состояния часов «на руке / сняты». Разрешение предоставляется на часах."
+    } else {
+        "Auto Sound Watch использует только датчик положения часов «на руке / сняты». Выдайте приложению разрешение «Датчики тела / Sensors» на часах; пульс не измеряется и не сохраняется."
     }
 
     private fun addHeader(content: LinearLayout) {
         content.addView(textView("◷  AUTO SOUND WATCH", 16f, TEAL, bold = true))
         addSpace(content, 2)
-        content.addView(textView("GALAXY WATCH 6 CLASSIC", 10f, MUTED))
+        content.addView(textView("GALAXY WATCH · СИГНАЛ НА ТЕЛЕФОН", 10f, MUTED))
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        if (!version.isNullOrBlank()) content.addView(textView("Версия $version", 9f, MUTED))
     }
 
     private fun newPage(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Extra side inset keeps capsule buttons inside the round display's safe area.
             setPadding(dp(27), dp(18), dp(27), dp(24))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -380,6 +363,7 @@ class MainActivity : Activity() {
             )
             setBackgroundColor(DEEP_BLUE)
         }
+        pageScrollView = scroll
         setContentView(scroll)
     }
 
@@ -427,7 +411,8 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
-        private const val REQUEST_MONITOR_PERMISSIONS = 5201
+        private const val REQUEST_SENSOR_PERMISSION = 5201
+        private const val REQUEST_NOTIFICATION_PERMISSION = 5202
         private val DEEP_BLUE = 0xFF09141A.toInt()
         private val TEAL = 0xFF5EEAD4.toInt()
         private val MUTED = 0xFFB0BEC5.toInt()

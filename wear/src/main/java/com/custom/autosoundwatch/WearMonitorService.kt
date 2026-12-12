@@ -1,23 +1,22 @@
 package com.custom.autosoundwatch
 
-import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 
 class WearMonitorService : Service(), SensorEventListener {
+    private val tag = "AutoSoundWatch"
     private lateinit var sensorManager: SensorManager
     private var offBodySensor: Sensor? = null
     private var hasReceivedSensorReading = false
@@ -35,14 +34,21 @@ class WearMonitorService : Service(), SensorEventListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val prefs = WatchPrefs.preferences(this)
+        if (!listenerRegistered) {
+            prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false).apply()
+        }
         if (!prefs.getBoolean(WatchPrefs.KEY_MONITORING, false)) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        if (!hasBodySensorPermission()) {
-            prefs.edit().putBoolean(WatchPrefs.KEY_MONITORING, false).apply()
+        if (!WearSensorPermissions.hasSensorAccess(this)) {
+            prefs.edit()
+                .putBoolean(WatchPrefs.KEY_MONITORING, false)
+                .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
+                .apply()
             WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "PERMISSION_REQUIRED")
+            WatchPrefs.notifyUi(this)
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -63,23 +69,23 @@ class WearMonitorService : Service(), SensorEventListener {
                 foregroundStarted = true
             }
         } catch (error: RuntimeException) {
+            Log.e(tag, "Could not promote monitor service to foreground", error)
             prefs.edit().putBoolean(WatchPrefs.KEY_MONITORING, false).apply()
             val status = if (Build.VERSION.SDK_INT >= 31 &&
                 error.javaClass.simpleName == "ForegroundServiceStartNotAllowedException"
-            ) "START_FROM_WATCH" else "PERMISSION_REQUIRED"
+            ) "START_FROM_WATCH" else "START_FAILED"
             WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, status)
+            WatchPrefs.notifyUi(this)
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
-        WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "MONITORING_STARTED")
-        WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
         val sensor = offBodySensor
         if (sensor == null) {
-            prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false).apply()
-            WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "SENSOR_UNAVAILABLE")
-            WatchPrefs.notifyUi(this)
-        } else if (!listenerRegistered) {
+            stopForUnavailableSensor(startId)
+            return START_NOT_STICKY
+        }
+        if (!listenerRegistered) {
             try {
                 // The first low-latency sample is the immediate on-start wrist-state check.
                 listenerRegistered = sensorManager.registerListener(
@@ -87,24 +93,33 @@ class WearMonitorService : Service(), SensorEventListener {
                     sensor,
                     SensorManager.SENSOR_DELAY_FASTEST
                 )
-                if (!listenerRegistered) {
-                    prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false).apply()
-                    WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "SENSOR_UNAVAILABLE")
-                } else {
-                    prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, true).apply()
-                }
             } catch (error: RuntimeException) {
-                prefs.edit()
-                    .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
-                    .putBoolean(WatchPrefs.KEY_MONITORING, false)
-                    .apply()
-                WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "PERMISSION_REQUIRED")
-                stopSelf(startId)
+                Log.e(tag, "Could not register the off-body sensor", error)
+                val status = if (error is SecurityException) "PERMISSION_REQUIRED" else "SENSOR_UNAVAILABLE"
+                stopForUnavailableSensor(startId, status)
                 return START_NOT_STICKY
             }
+            if (!listenerRegistered) {
+                stopForUnavailableSensor(startId)
+                return START_NOT_STICKY
+            }
+            prefs.edit().putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, true).apply()
         }
+
+        WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "MONITORING_STARTED")
+        WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
         WatchPrefs.notifyUi(this)
         return START_STICKY
+    }
+
+    private fun stopForUnavailableSensor(startId: Int, status: String = "SENSOR_UNAVAILABLE") {
+        WatchPrefs.preferences(this).edit()
+            .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
+            .putBoolean(WatchPrefs.KEY_MONITORING, false)
+            .apply()
+        WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, status)
+        WatchPrefs.notifyUi(this)
+        stopSelf(startId)
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -117,7 +132,6 @@ class WearMonitorService : Service(), SensorEventListener {
         hasReceivedSensorReading = true
         if (isFirstReading || previous != state) {
             prefs.edit().putString(WatchPrefs.KEY_WATCH_STATE, state).apply()
-            WatchAudioController.applyForState(this, state)
             WatchWearMessenger.sendState(this, state)
             WatchPrefs.notifyUi(this)
         }
@@ -131,6 +145,7 @@ class WearMonitorService : Service(), SensorEventListener {
         val wasMonitoring = prefs.getBoolean(WatchPrefs.KEY_MONITORING, false)
         prefs.edit()
             .putBoolean(WatchPrefs.KEY_MONITORING, false)
+            .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
             .apply()
         if (wasMonitoring) {
             WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
@@ -141,12 +156,6 @@ class WearMonitorService : Service(), SensorEventListener {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun hasBodySensorPermission(): Boolean {
-        return Build.VERSION.SDK_INT < 23 ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) ==
-            PackageManager.PERMISSION_GRANTED
-    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= 26) {

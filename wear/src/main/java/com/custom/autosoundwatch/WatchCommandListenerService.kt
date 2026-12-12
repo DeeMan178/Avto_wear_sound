@@ -1,12 +1,9 @@
 package com.custom.autosoundwatch
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.google.android.gms.wearable.MessageEvent
-import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.WearableListenerService
 
 class WatchCommandListenerService : WearableListenerService() {
@@ -18,28 +15,11 @@ class WatchCommandListenerService : WearableListenerService() {
                 "STOP" -> stopMonitoringFromPhone()
                 "SYNC" -> sendCurrentStatus()
             }
-            "/watch_config" -> applyPhoneConfig(payload)
-        }
-    }
-
-    override fun onPeerConnected(node: Node) {
-        super.onPeerConnected(node)
-        if (WatchPrefs.preferences(this).getBoolean(WatchPrefs.KEY_MONITORING, false)) {
-            WatchWearMessenger.sendToNode(
-                this,
-                node,
-                WatchPrefs.PATH_WATCH_STATE,
-                "MONITORING_STARTED"
-            )
-            WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
         }
     }
 
     private fun startMonitoringFromPhone() {
-        if (Build.VERSION.SDK_INT >= 23 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!WearSensorPermissions.hasSensorAccess(this)) {
             WatchPrefs.preferences(this).edit()
                 .putBoolean(WatchPrefs.KEY_MONITORING, false)
                 .apply()
@@ -54,6 +34,7 @@ class WatchCommandListenerService : WearableListenerService() {
 
         WatchPrefs.preferences(this).edit()
             .putBoolean(WatchPrefs.KEY_MONITORING, true)
+            .putBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
             .apply()
         try {
             ContextCompat.startForegroundService(
@@ -66,7 +47,7 @@ class WatchCommandListenerService : WearableListenerService() {
                 .apply()
             val status = if (Build.VERSION.SDK_INT >= 31 &&
                 error.javaClass.simpleName == "ForegroundServiceStartNotAllowedException"
-            ) "START_FROM_WATCH" else "PERMISSION_REQUIRED"
+            ) "START_FROM_WATCH" else "START_FAILED"
             WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, status)
         }
         WatchPrefs.notifyUi(this)
@@ -86,22 +67,24 @@ class WatchCommandListenerService : WearableListenerService() {
     }
 
     private fun sendCurrentStatus() {
-        if (WatchPrefs.preferences(this).getBoolean(WatchPrefs.KEY_MONITORING, false)) {
-            WatchWearMessenger.sendToPhone(
-                this,
-                WatchPrefs.PATH_WATCH_STATE,
-                "MONITORING_STARTED"
-            )
-            WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
-            if (!WatchPrefs.preferences(this).getBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)) {
+        val prefs = WatchPrefs.preferences(this)
+        val monitoring = prefs.getBoolean(WatchPrefs.KEY_MONITORING, false)
+        val sensorAvailable = prefs.getBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
+        when {
+            monitoring && sensorAvailable -> {
                 WatchWearMessenger.sendToPhone(
                     this,
                     WatchPrefs.PATH_WATCH_STATE,
-                    "SENSOR_UNAVAILABLE"
+                    "MONITORING_STARTED"
                 )
+                WatchWearMessenger.sendState(this, WatchPrefs.currentState(this))
             }
-        } else {
-            WatchWearMessenger.sendToPhone(
+            monitoring -> WatchWearMessenger.sendToPhone(
+                this,
+                WatchPrefs.PATH_WATCH_STATE,
+                "SENSOR_UNAVAILABLE"
+            )
+            else -> WatchWearMessenger.sendToPhone(
                 this,
                 WatchPrefs.PATH_WATCH_STATE,
                 "WATCH_IDLE"
@@ -109,22 +92,4 @@ class WatchCommandListenerService : WearableListenerService() {
         }
     }
 
-    private fun applyPhoneConfig(payload: String) {
-        val editor = WatchPrefs.preferences(this).edit()
-        payload.split(';').forEach { field ->
-            val parts = field.split('=', limit = 2)
-            if (parts.size != 2) return@forEach
-            val mode = parts[1].trim().lowercase()
-            if (mode !in setOf(WatchPrefs.MODE_NORMAL, WatchPrefs.MODE_VIBRATE, WatchPrefs.MODE_SILENT)) {
-                return@forEach
-            }
-            when (parts[0].trim()) {
-                "onWrist" -> editor.putString(WatchPrefs.KEY_SOUND_ON_WRIST, mode)
-                "offWrist" -> editor.putString(WatchPrefs.KEY_SOUND_OFF_WRIST, mode)
-            }
-        }
-        editor.apply()
-        WatchAudioController.applyForState(this, WatchPrefs.currentState(this))
-        WatchPrefs.notifyUi(this)
-    }
 }

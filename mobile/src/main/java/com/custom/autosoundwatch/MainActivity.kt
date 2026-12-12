@@ -154,25 +154,27 @@ class MainActivity : Activity() {
         val watchError = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
         val stateText = when {
             !enabled -> "Запустите мониторинг, чтобы связать звук телефона с часами."
-            !connected -> "Телефон не видит часы. Проверьте Galaxy Wearable и установите оба APK из одного Actions run."
-            watchError == "permission" -> "Откройте Auto Sound Watch на часах, нажмите «Запустить» и разрешите «Датчики тела / Sensors». Затем повторите синхронизацию здесь."
-            watchError == "launch" -> "Wear OS блокирует запуск датчика из телефона в фоне. Откройте приложение на часах и нажмите «Запустить»."
-            watchError == "sensor" -> "Сервис часов запущен, но датчик снятия не найден."
-            !watchRunning -> "Часы подключены — ожидаю запуск мониторинга…"
+            !connected -> "Телефон не видит часы. Проверьте Galaxy Wearable и установите оба APK из одного GitHub Release."
+            watchError == "permission" -> "Часам не хватает доступа к датчику. На Wear OS 6 он называется «Здоровье / Частота пульса»; откройте приложение на часах, выдайте доступ и повторите проверку."
+            watchError == "launch" -> "Wear OS не разрешила запуск службы в фоне. Откройте Auto Sound Watch на часах и нажмите «Запустить мониторинг»."
+            watchError == "sensor" -> "Мониторинг запущен, но датчик снятия не найден на часах."
+            watchError == "start_failed" -> "Часы получили команду, но не смогли запустить службу мониторинга. Запустите её из приложения на часах."
+            watchError == "idle" -> "Приложение часов отвечает, но мониторинг выключен. Откройте его на часах и нажмите «Запустить мониторинг»."
+            watchError == "no_response" -> "Телефон видит часы, но приложение часов не ответило. Проверьте, что оба APK установлены из одного GitHub Release, затем запустите мониторинг на часах."
+            !watchRunning -> "Часы подключены — ожидаю подтверждение приложения часов…"
             onWrist -> "Часы на руке — звук ${ringPercent}%"
             else -> "Часы сняты — звук ${ringPercent}%"
         }
         content.addView(textView(stateText, 15f, Color.WHITE))
         if (enabled && (!connected || !watchRunning)) {
             val retryLabel = when (watchError) {
-                "permission" -> "Повторить после разрешения"
-                "launch" -> "Проверить после запуска на часах"
-                else -> "Повторить синхронизацию"
+                "permission" -> "Проверить после выдачи доступа"
+                "launch", "idle" -> "Проверить после запуска на часах"
+                else -> "Повторить команду часам"
             }
             content.addView(
                 capsuleButton(retryLabel) {
-                    if (watchError == "permission") PhoneStateCoordinator.retryWatchStart(this)
-                    else PhoneStateCoordinator.refreshConnection(this)
+                    PhoneStateCoordinator.retryWatchStart(this)
                 }, matchParentParams(top = 10)
             )
         }

@@ -245,13 +245,16 @@ object PhoneWearMessenger {
 }
 
 object PhoneStateCoordinator {
+    private const val MONITOR_START_RESPONSE_TIMEOUT_MS = 15_000L
     private val handler = Handler(Looper.getMainLooper())
     private var pendingTask: Runnable? = null
+    private var startResponseTimeout: Runnable? = null
 
     fun startMonitoring(context: Context) {
         val appContext = context.applicationContext
         val prefs = PhonePrefs.preferences(appContext)
         cancelPending()
+        cancelStartResponseTimeout()
         PhoneAudioController.captureOriginalIfNeeded(appContext)
         prefs.edit()
             .putBoolean(PhonePrefs.KEY_MONITORING, true)
@@ -264,6 +267,7 @@ object PhoneStateCoordinator {
         prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, currentState).apply()
         PhoneWearMessenger.sendMonitoring(appContext, true)
         PhoneWearMessenger.refreshConnection(appContext)
+        scheduleStartResponseTimeout(appContext)
         PhonePrefs.notifyUi(appContext)
     }
 
@@ -271,9 +275,11 @@ object PhoneStateCoordinator {
         val appContext = context.applicationContext
         val prefs = PhonePrefs.preferences(appContext)
         cancelPending()
+        cancelStartResponseTimeout()
         prefs.edit()
             .putBoolean(PhonePrefs.KEY_MONITORING, false)
             .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .remove(PhonePrefs.KEY_WATCH_ERROR)
             .apply()
         PhoneWearMessenger.sendMonitoring(appContext, false)
         if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
@@ -286,6 +292,7 @@ object PhoneStateCoordinator {
         if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return
         val appContext = context.applicationContext
         if (dispatchToMain { receiveWatchState(appContext, state) }) return
+        cancelStartResponseTimeout()
         val prefs = PhonePrefs.preferences(appContext)
         prefs.edit()
             .putString(PhonePrefs.KEY_WATCH_STATE, state)
@@ -329,11 +336,13 @@ object PhoneStateCoordinator {
         val appContext = context.applicationContext
         val prefs = PhonePrefs.preferences(appContext)
         if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) return
+        cancelStartResponseTimeout()
         prefs.edit()
             .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
             .remove(PhonePrefs.KEY_WATCH_ERROR)
             .apply()
         PhoneWearMessenger.refreshConnection(appContext)
+        scheduleStartResponseTimeout(appContext)
         PhonePrefs.notifyUi(appContext)
     }
 
@@ -357,6 +366,7 @@ object PhoneStateCoordinator {
             nodes.forEach { node ->
                 PhoneWearMessenger.sendToNode(appContext, node, PhonePrefs.PATH_MONITORING, command)
             }
+            if (monitoring && !hasWatchIssue) scheduleStartResponseTimeout(appContext)
         }
         if (!wasConnected) PhonePrefs.notifyUi(appContext)
     }
@@ -370,6 +380,7 @@ object PhoneStateCoordinator {
         val hasWatchIssue = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) != null
         val command = if (monitoring && !hasWatchIssue) "START" else "SYNC"
         PhoneWearMessenger.sendToNode(appContext, node, PhonePrefs.PATH_MONITORING, command)
+        if (monitoring && !hasWatchIssue) scheduleStartResponseTimeout(appContext)
         PhonePrefs.notifyUi(appContext)
     }
 
@@ -385,6 +396,7 @@ object PhoneStateCoordinator {
         if (watchMonitoring) {
             receiveWatchState(appContext, state)
         } else {
+            markWatchIdle(appContext)
             PhonePrefs.notifyUi(appContext)
         }
     }
@@ -392,13 +404,13 @@ object PhoneStateCoordinator {
     fun markWatchIssue(context: Context, issue: String) {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchIssue(appContext, issue) }) return
+        cancelStartResponseTimeout()
         val prefs = PhonePrefs.preferences(appContext)
-        val running = issue == "sensor"
         val changed = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) != issue ||
-            prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) != running
+            prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
         prefs.edit()
             .putString(PhonePrefs.KEY_WATCH_ERROR, issue)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, running)
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
             .apply()
         if (changed) PhonePrefs.notifyUi(appContext)
     }
@@ -406,15 +418,26 @@ object PhoneStateCoordinator {
     fun markWatchIdle(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchIdle(appContext) }) return
+        cancelStartResponseTimeout()
         val prefs = PhonePrefs.preferences(appContext)
-        val wasRunning = prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-        prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false).apply()
-        if (wasRunning) PhonePrefs.notifyUi(appContext)
+        val error = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
+        val hasSpecificWatchIssue = error == "permission" || error == "launch" ||
+            error == "sensor" || error == "start_failed"
+        val shouldShowIdle = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
+            !hasSpecificWatchIssue
+        val nextError = if (shouldShowIdle) "idle" else error
+        val changed = prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) || error != nextError
+        val editor = prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+        if (nextError == null) editor.remove(PhonePrefs.KEY_WATCH_ERROR)
+        else editor.putString(PhonePrefs.KEY_WATCH_ERROR, nextError)
+        editor.apply()
+        if (changed) PhonePrefs.notifyUi(appContext)
     }
 
     fun handlePeerDisconnected(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { handlePeerDisconnected(appContext) }) return
+        cancelStartResponseTimeout()
         val prefs = PhonePrefs.preferences(appContext)
         cancelPending()
         prefs.edit()
@@ -432,11 +455,13 @@ object PhoneStateCoordinator {
     fun handleWatchStopped(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { handleWatchStopped(appContext) }) return
+        cancelStartResponseTimeout()
         val prefs = PhonePrefs.preferences(appContext)
         cancelPending()
         prefs.edit()
             .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
             .putBoolean(PhonePrefs.KEY_MONITORING, false)
+            .remove(PhonePrefs.KEY_WATCH_ERROR)
             .apply()
         if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
             PhoneAudioController.restoreOriginal(appContext)
@@ -447,11 +472,35 @@ object PhoneStateCoordinator {
     fun markWatchRunning(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchRunning(appContext) }) return
+        cancelStartResponseTimeout()
         PhonePrefs.preferences(appContext).edit()
             .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
             .remove(PhonePrefs.KEY_WATCH_ERROR)
             .apply()
         PhonePrefs.notifyUi(appContext)
+    }
+
+    private fun scheduleStartResponseTimeout(context: Context) {
+        if (startResponseTimeout != null) return
+        val appContext = context.applicationContext
+        val timeout = Runnable {
+            val prefs = PhonePrefs.preferences(appContext)
+            val canReportNoResponse = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
+                !prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) &&
+                prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) == null
+            if (canReportNoResponse) {
+                prefs.edit().putString(PhonePrefs.KEY_WATCH_ERROR, "no_response").apply()
+                PhonePrefs.notifyUi(appContext)
+            }
+            startResponseTimeout = null
+        }
+        startResponseTimeout = timeout
+        handler.postDelayed(timeout, MONITOR_START_RESPONSE_TIMEOUT_MS)
+    }
+
+    private fun cancelStartResponseTimeout() {
+        startResponseTimeout?.let(handler::removeCallbacks)
+        startResponseTimeout = null
     }
 
     fun cancelPending() {
