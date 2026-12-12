@@ -21,6 +21,7 @@ class WatchStateListenerService : WearableListenerService() {
                 "WATCH_IDLE" -> PhoneStateCoordinator.markWatchIdle(this)
                 "SENSOR_UNAVAILABLE" -> PhoneStateCoordinator.markWatchIssue(this, "sensor")
                 "PERMISSION_REQUIRED" -> PhoneStateCoordinator.markWatchIssue(this, "permission")
+                "START_FROM_WATCH" -> PhoneStateCoordinator.markWatchIssue(this, "launch")
             }
         }
     }

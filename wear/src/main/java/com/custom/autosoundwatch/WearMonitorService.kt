@@ -64,7 +64,10 @@ class WearMonitorService : Service(), SensorEventListener {
             }
         } catch (error: RuntimeException) {
             prefs.edit().putBoolean(WatchPrefs.KEY_MONITORING, false).apply()
-            WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, "PERMISSION_REQUIRED")
+            val status = if (Build.VERSION.SDK_INT >= 31 &&
+                error.javaClass.simpleName == "ForegroundServiceStartNotAllowedException"
+            ) "START_FROM_WATCH" else "PERMISSION_REQUIRED"
+            WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, status)
             stopSelf(startId)
             return START_NOT_STICKY
         }

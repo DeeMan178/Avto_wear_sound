@@ -325,6 +325,18 @@ object PhoneStateCoordinator {
         PhoneWearMessenger.refreshConnection(context.applicationContext)
     }
 
+    fun retryWatchStart(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) return
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .remove(PhonePrefs.KEY_WATCH_ERROR)
+            .apply()
+        PhoneWearMessenger.refreshConnection(appContext)
+        PhonePrefs.notifyUi(appContext)
+    }
+
     fun onConnectionSnapshot(context: Context, nodes: List<Node>) {
         val appContext = context.applicationContext
         if (dispatchToMain { onConnectionSnapshot(appContext, nodes.toList()) }) return

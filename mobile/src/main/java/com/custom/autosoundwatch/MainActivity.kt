@@ -155,7 +155,8 @@ class MainActivity : Activity() {
         val stateText = when {
             !enabled -> "Запустите мониторинг, чтобы связать звук телефона с часами."
             !connected -> "Телефон не видит часы. Проверьте Galaxy Wearable и установите оба APK из одного Actions run."
-            watchError == "permission" -> "На часах разрешите доступ к датчикам тела и запустите мониторинг."
+            watchError == "permission" -> "Откройте Auto Sound Watch на часах, нажмите «Запустить» и разрешите «Датчики тела / Sensors». Затем повторите синхронизацию здесь."
+            watchError == "launch" -> "Wear OS блокирует запуск датчика из телефона в фоне. Откройте приложение на часах и нажмите «Запустить»."
             watchError == "sensor" -> "Сервис часов запущен, но датчик снятия не найден."
             !watchRunning -> "Часы подключены — ожидаю запуск мониторинга…"
             onWrist -> "Часы на руке — звук ${ringPercent}%"
@@ -163,9 +164,15 @@ class MainActivity : Activity() {
         }
         content.addView(textView(stateText, 15f, Color.WHITE))
         if (enabled && (!connected || !watchRunning)) {
+            val retryLabel = when (watchError) {
+                "permission" -> "Повторить после разрешения"
+                "launch" -> "Проверить после запуска на часах"
+                else -> "Повторить синхронизацию"
+            }
             content.addView(
-                capsuleButton("Повторить синхронизацию") {
-                    PhoneStateCoordinator.refreshConnection(this)
+                capsuleButton(retryLabel) {
+                    if (watchError == "permission") PhoneStateCoordinator.retryWatchStart(this)
+                    else PhoneStateCoordinator.refreshConnection(this)
                 }, matchParentParams(top = 10)
             )
         }
@@ -335,9 +342,16 @@ class MainActivity : Activity() {
 
     private fun openNotificationPolicySettings() {
         openedDndSettings = true
-        runCatching {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-        }.onFailure {
+        val appSpecificIntent = Intent("android.settings.NOTIFICATION_POLICY_ACCESS_DETAIL_SETTINGS")
+            .putExtra("android.provider.extra.APP_PACKAGE", packageName)
+        val opened = runCatching { startActivity(appSpecificIntent) }.isSuccess ||
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                        .putExtra("android.provider.extra.APP_PACKAGE", packageName)
+                )
+            }.isSuccess
+        if (!opened) {
             openedDndSettings = false
             pendingMonitoringEnable = false
             Toast.makeText(this, "Не удалось открыть настройки доступа. Проверьте раздел «Не беспокоить» вручную.", Toast.LENGTH_LONG).show()

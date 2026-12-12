@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.net.Uri
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -87,7 +88,14 @@ class MainActivity : Activity() {
         if (bodyPermissionGranted) {
             startMonitorService()
         } else {
-            Toast.makeText(this, "Для отслеживания положения нужно разрешение на датчики тела", Toast.LENGTH_LONG).show()
+            AlertDialog.Builder(this)
+                .setTitle("Нет доступа к датчику")
+                .setMessage(
+                    "Откройте настройки Auto Sound Watch именно на часах: Приложения → Auto Sound Watch → Разрешения → «Датчики тела / Sensors». Этот доступ нельзя выдать из приложения телефона."
+                )
+                .setPositiveButton("Открыть настройки приложения") { _, _ -> openAppDetailsSettings() }
+                .setNegativeButton("Позже", null)
+                .show()
         }
     }
 
@@ -108,6 +116,7 @@ class MainActivity : Activity() {
         val enabled = prefs.getBoolean(WatchPrefs.KEY_MONITORING, false)
         val state = WatchPrefs.currentState(this)
         val sensorAvailable = prefs.getBoolean(WatchPrefs.KEY_SENSOR_AVAILABLE, false)
+        val bodyPermissionGranted = hasBodySensorPermission()
 
         content.addView(
             textView(
@@ -134,6 +143,24 @@ class MainActivity : Activity() {
                     11f,
                     if (sensorAvailable) TEAL else MUTED
                 )
+            )
+        }
+        if (!bodyPermissionGranted) {
+            addSpace(content, 8)
+            content.addView(
+                textView(
+                    "Разрешение нужно запросить в Auto Sound Watch на часах. Если запрос уже отклонён, откройте настройки приложения и разрешите «Датчики тела / Sensors».",
+                    10f,
+                    MUTED
+                )
+            )
+            content.addView(
+                capsuleButton("Запросить доступ к датчику") { requestPermissionsAndStart() },
+                matchParentParams(top = 6)
+            )
+            content.addView(
+                capsuleButton("Настройки Auto Sound Watch") { openAppDetailsSettings() },
+                matchParentParams(top = 6)
             )
         }
 
@@ -246,20 +273,41 @@ class MainActivity : Activity() {
 
     private fun openNotificationPolicySettings() {
         openedDndSettings = true
-        runCatching {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-        }.onFailure {
+        val appSpecificIntent = Intent("android.settings.NOTIFICATION_POLICY_ACCESS_DETAIL_SETTINGS")
+            .putExtra("android.provider.extra.APP_PACKAGE", packageName)
+        val opened = runCatching { startActivity(appSpecificIntent) }.isSuccess ||
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                        .putExtra("android.provider.extra.APP_PACKAGE", packageName)
+                )
+            }.isSuccess
+        if (!opened) {
             openedDndSettings = false
             Toast.makeText(this, "Откройте настройки «Не беспокоить» вручную", Toast.LENGTH_LONG).show()
         }
     }
 
+    private fun hasBodySensorPermission(): Boolean =
+        Build.VERSION.SDK_INT < 23 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun openAppDetailsSettings() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", packageName, null)
+                }
+            )
+        }.onFailure {
+            Toast.makeText(this, "Откройте вручную настройки приложения на часах", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun requestPermissionsAndStart() {
         val required = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 23 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasBodySensorPermission()) {
             required += Manifest.permission.BODY_SENSORS
         }
         if (Build.VERSION.SDK_INT >= 33 &&

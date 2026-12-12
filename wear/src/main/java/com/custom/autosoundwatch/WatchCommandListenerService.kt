@@ -60,15 +60,14 @@ class WatchCommandListenerService : WearableListenerService() {
                 this,
                 Intent(this, WearMonitorService::class.java)
             )
-        } catch (_: RuntimeException) {
+        } catch (error: RuntimeException) {
             WatchPrefs.preferences(this).edit()
                 .putBoolean(WatchPrefs.KEY_MONITORING, false)
                 .apply()
-            WatchWearMessenger.sendToPhone(
-                this,
-                WatchPrefs.PATH_WATCH_STATE,
-                "PERMISSION_REQUIRED"
-            )
+            val status = if (Build.VERSION.SDK_INT >= 31 &&
+                error.javaClass.simpleName == "ForegroundServiceStartNotAllowedException"
+            ) "START_FROM_WATCH" else "PERMISSION_REQUIRED"
+            WatchWearMessenger.sendToPhone(this, WatchPrefs.PATH_WATCH_STATE, status)
         }
         WatchPrefs.notifyUi(this)
     }
