@@ -21,6 +21,7 @@ object PhonePrefs {
     const val KEY_WATCH_RUNNING = "watch_monitor_running"
     const val KEY_WATCH_STATE = "watch_state"
     const val KEY_WATCH_ERROR = "watch_error"
+    const val KEY_LAST_WATCH_SNAPSHOT_AT = "last_watch_snapshot_at"
     const val KEY_APPLIED_STATE = "applied_state"
 
     const val KEY_RING_ON = "phone_ring_on_wrist"
@@ -227,6 +228,38 @@ object PhoneWearMessenger {
         }.onFailure { error ->
             Log.w(TAG, "Wearable services are unavailable", error)
         }
+        refreshLatestWatchSnapshot(appContext)
+    }
+
+    private fun refreshLatestWatchSnapshot(context: Context) {
+        val appContext = context.applicationContext
+        runCatching {
+            Wearable.getDataClient(appContext).getDataItems()
+                .addOnSuccessListener { items ->
+                    try {
+                        for (item in items) {
+                            if (item.uri.path != PhonePrefs.PATH_WATCH_STATE_SNAPSHOT) continue
+                            val map = DataMapItem.fromDataItem(item).dataMap
+                            val state = map.getString("state") ?: continue
+                            PhoneStateCoordinator.receiveWatchSnapshot(
+                                appContext,
+                                state,
+                                map.getBoolean("monitoring", false),
+                                map.getLong("updated_at", 0L)
+                            )
+                        }
+                    } catch (error: RuntimeException) {
+                        Log.w(TAG, "Could not read saved watch status", error)
+                    } finally {
+                        items.release()
+                    }
+                }
+                .addOnFailureListener { error ->
+                    Log.w(TAG, "Could not query saved watch status", error)
+                }
+        }.onFailure { error ->
+            Log.w(TAG, "Wearable data service is unavailable", error)
+        }
     }
 
     private fun sendToConnectedNodes(context: Context, path: String, payload: String) {
@@ -384,15 +417,35 @@ object PhoneStateCoordinator {
         PhonePrefs.notifyUi(appContext)
     }
 
-    fun receiveWatchSnapshot(context: Context, state: String, watchMonitoring: Boolean) {
+    fun receiveWatchSnapshot(
+        context: Context,
+        state: String,
+        watchMonitoring: Boolean,
+        updatedAt: Long = 0L
+    ) {
         if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return
         val appContext = context.applicationContext
-        if (dispatchToMain { receiveWatchSnapshot(appContext, state, watchMonitoring) }) return
+        if (dispatchToMain {
+                receiveWatchSnapshot(appContext, state, watchMonitoring, updatedAt)
+            }
+        ) return
+
         val prefs = PhonePrefs.preferences(appContext)
-        prefs.edit()
+        val lastUpdatedAt = prefs.getLong(PhonePrefs.KEY_LAST_WATCH_SNAPSHOT_AT, 0L)
+        if (updatedAt > 0L && lastUpdatedAt > 0L && updatedAt < lastUpdatedAt) return
+        val alreadyApplied = updatedAt > 0L && updatedAt == lastUpdatedAt &&
+            prefs.getString(PhonePrefs.KEY_WATCH_STATE, null) == state &&
+            prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) == watchMonitoring
+        if (alreadyApplied) return
+
+        val editor = prefs.edit()
             .putString(PhonePrefs.KEY_WATCH_STATE, state)
             .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, watchMonitoring)
-            .apply()
+        if (updatedAt > lastUpdatedAt) {
+            editor.putLong(PhonePrefs.KEY_LAST_WATCH_SNAPSHOT_AT, updatedAt)
+        }
+        editor.apply()
+
         if (watchMonitoring) {
             receiveWatchState(appContext, state)
         } else {

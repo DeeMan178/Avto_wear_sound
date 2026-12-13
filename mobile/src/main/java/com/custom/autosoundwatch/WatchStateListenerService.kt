@@ -37,7 +37,8 @@ class WatchStateListenerService : WearableListenerService() {
                 val map = DataMapItem.fromDataItem(event.dataItem).dataMap
                 val state = map.getString("state") ?: continue
                 val monitoring = map.getBoolean("monitoring", false)
-                PhoneStateCoordinator.receiveWatchSnapshot(this, state, monitoring)
+                val updatedAt = map.getLong("updated_at", 0L)
+                PhoneStateCoordinator.receiveWatchSnapshot(this, state, monitoring, updatedAt)
             }
         } catch (error: RuntimeException) {
             Log.w("AutoSoundWatch", "Could not process watch state snapshot", error)

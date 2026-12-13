@@ -416,6 +416,8 @@ class MainActivity : Activity() {
         }
         titleBlock.addView(textView("Auto Sound Watch", 21f, Color.WHITE, bold = true))
         titleBlock.addView(textView("PHONE  ·  GALAXY WATCH", 10f, MUTED, bold = true))
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        if (!version.isNullOrBlank()) titleBlock.addView(textView("Версия $version", 9f, MUTED))
         row.addView(titleBlock, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         content.addView(row)
     }
