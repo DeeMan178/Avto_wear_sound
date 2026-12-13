@@ -46,25 +46,47 @@ jobs:
           aapt="$(find "$android_sdk/build-tools" -maxdepth 2 -type f -name aapt | sort -V | tail -n 1)"
           phone_apk="$(find mobile/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
           watch_apk="$(find wear/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
-          test -x "$apksigner" || { echo "apksigner not found" >&2; exit 1; }
-          test -x "$aapt" || { echo "aapt not found" >&2; exit 1; }
+          if [[ -z "$phone_apk" || -z "$watch_apk" ]]; then
+            echo "::error::Phone or watch APK was not produced (phone='$phone_apk', watch='$watch_apk')"
+            exit 1
+          fi
+          test -x "$apksigner" || { echo "::error::apksigner not found at '$apksigner'"; exit 1; }
+          test -x "$aapt" || { echo "::error::aapt not found at '$aapt'"; exit 1; }
           read_apk_metadata() {
             "$aapt" dump badging "$1" | awk -F"'" '/^package: name=/ {print $2, $4, $6; found=1} END {if (!found) exit 1}'
           }
-          read -r phone_package phone_version_code phone_version_name <<< "$(read_apk_metadata "$phone_apk")"
-          read -r watch_package watch_version_code watch_version_name <<< "$(read_apk_metadata "$watch_apk")"
-          phone_certificate="$("$apksigner" verify --print-certs "$phone_apk" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2; exit}')"
-          watch_certificate="$("$apksigner" verify --print-certs "$watch_apk" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2; exit}')"
+          if ! phone_metadata="$(read_apk_metadata "$phone_apk")"; then
+            echo "::error::Could not read metadata from phone APK '$phone_apk' using '$aapt'"
+            exit 1
+          fi
+          if ! watch_metadata="$(read_apk_metadata "$watch_apk")"; then
+            echo "::error::Could not read metadata from watch APK '$watch_apk' using '$aapt'"
+            exit 1
+          fi
+          read -r phone_package phone_version_code phone_version_name <<< "$phone_metadata"
+          read -r watch_package watch_version_code watch_version_name <<< "$watch_metadata"
+          if ! phone_certificate="$("$apksigner" verify --print-certs "$phone_apk" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {if (!found) {print $2; found=1}} END {if (!found) exit 1}')"; then
+            echo "::error::Could not verify or read the phone APK signing certificate with '$apksigner'"
+            exit 1
+          fi
+          if ! watch_certificate="$("$apksigner" verify --print-certs "$watch_apk" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {if (!found) {print $2; found=1}} END {if (!found) exit 1}')"; then
+            echo "::error::Could not verify or read the watch APK signing certificate with '$apksigner'"
+            exit 1
+          fi
+          if [[ -z "$phone_package" || -z "$watch_package" || -z "$phone_version_code" || -z "$watch_version_code" || -z "$phone_version_name" || -z "$watch_version_name" ]]; then
+            echo "::error::Incomplete APK metadata (phone='$phone_metadata', watch='$watch_metadata')"
+            exit 1
+          fi
           if [[ "$phone_package" != "com.custom.autosoundwatch" || "$watch_package" != "$phone_package" ]]; then
-            echo "Phone/watch package IDs do not match: $phone_package / $watch_package" >&2
+            echo "::error::Phone/watch package IDs do not match: '$phone_package' / '$watch_package'"
             exit 1
           fi
           if [[ "$phone_version_code" != "$watch_version_code" || "$phone_version_name" != "$watch_version_name" ]]; then
-            echo "Phone/watch versions do not match: $phone_version_name ($phone_version_code) / $watch_version_name ($watch_version_code)" >&2
+            echo "::error::Phone/watch versions do not match: '$phone_version_name' ($phone_version_code) / '$watch_version_name' ($watch_version_code)"
             exit 1
           fi
           if [[ -z "$phone_certificate" || "$phone_certificate" != "$watch_certificate" ]]; then
-            echo "Phone/watch APK signing certificates do not match" >&2
+            echo "::error::Phone/watch APK signing certificates do not match: '$phone_certificate' / '$watch_certificate'"
             exit 1
           fi
           {
@@ -74,7 +96,6 @@ jobs:
             echo "- Version: \`$phone_version_name\` (code \`$phone_version_code\`)"
             echo "- Shared signing certificate SHA-256: \`$phone_certificate\`"
           } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Upload phone APK artifact
         uses: actions/upload-artifact@v4
         with:
