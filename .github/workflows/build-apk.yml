@@ -42,8 +42,9 @@ jobs:
             echo "Android SDK path is not configured" >&2
             exit 1
           fi
-          apksigner="$(find "$android_sdk/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
-          aapt="$(find "$android_sdk/build-tools" -maxdepth 2 -type f -name aapt | sort -V | tail -n 1)"
+          build_tools="$android_sdk/build-tools/35.0.0"
+          apksigner="$build_tools/apksigner"
+          aapt="$build_tools/aapt"
           phone_apk="$(find mobile/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
           watch_apk="$(find wear/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
           if [[ -z "$phone_apk" || -z "$watch_apk" ]]; then
@@ -65,12 +66,24 @@ jobs:
           fi
           read -r phone_package phone_version_code phone_version_name <<< "$phone_metadata"
           read -r watch_package watch_version_code watch_version_name <<< "$watch_metadata"
-          if ! phone_certificate="$("$apksigner" verify --print-certs "$phone_apk" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {if (!found) {print $2; found=1}} END {if (!found) exit 1}')"; then
-            echo "::error::Could not verify or read the phone APK signing certificate with '$apksigner'"
+          if ! phone_signer_output="$("$apksigner" verify --print-certs "$phone_apk" 2>&1)"; then
+            details="$(printf '%s' "$phone_signer_output" | tr '\n' ' ' | cut -c1-500)"
+            echo "::error::apksigner failed for the phone APK: $details"
             exit 1
           fi
-          if ! watch_certificate="$("$apksigner" verify --print-certs "$watch_apk" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {if (!found) {print $2; found=1}} END {if (!found) exit 1}')"; then
-            echo "::error::Could not verify or read the watch APK signing certificate with '$apksigner'"
+          if ! phone_certificate="$(printf '%s\n' "$phone_signer_output" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {if (!found) {print $2; found=1}} END {if (!found) exit 1}')"; then
+            details="$(printf '%s' "$phone_signer_output" | tr '\n' ' ' | cut -c1-500)"
+            echo "::error::Could not parse phone APK SHA-256 certificate from apksigner output: $details"
+            exit 1
+          fi
+          if ! watch_signer_output="$("$apksigner" verify --print-certs "$watch_apk" 2>&1)"; then
+            details="$(printf '%s' "$watch_signer_output" | tr '\n' ' ' | cut -c1-500)"
+            echo "::error::apksigner failed for the watch APK: $details"
+            exit 1
+          fi
+          if ! watch_certificate="$(printf '%s\n' "$watch_signer_output" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {if (!found) {print $2; found=1}} END {if (!found) exit 1}')"; then
+            details="$(printf '%s' "$watch_signer_output" | tr '\n' ' ' | cut -c1-500)"
+            echo "::error::Could not parse watch APK SHA-256 certificate from apksigner output: $details"
             exit 1
           fi
           if [[ -z "$phone_package" || -z "$watch_package" || -z "$phone_version_code" || -z "$watch_version_code" || -z "$phone_version_name" || -z "$watch_version_name" ]]; then
