@@ -3,6 +3,8 @@ package com.custom.autosoundwatch
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -39,7 +41,11 @@ class MainActivity : Activity() {
     private val connectionHandler = Handler(Looper.getMainLooper())
     private val connectionRefresh = object : Runnable {
         override fun run() {
-            if (!isFinishing) {
+            val source = PhonePrefs.preferences(this@MainActivity).getString(
+                PhonePrefs.KEY_STATE_SOURCE,
+                PhonePrefs.STATE_SOURCE_WEAR_SENSOR
+            )
+            if (!isFinishing && source != PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) {
                 PhoneStateCoordinator.refreshConnection(this@MainActivity)
                 connectionHandler.postDelayed(this, CONNECTION_REFRESH_INTERVAL_MS)
             }
@@ -103,7 +109,13 @@ class MainActivity : Activity() {
         PhoneStateCoordinator.refreshConnection(this)
         if (screen == Screen.SETTINGS) renderCurrentScreen()
         connectionHandler.removeCallbacks(connectionRefresh)
-        connectionHandler.postDelayed(connectionRefresh, CONNECTION_REFRESH_INTERVAL_MS)
+        val stateSource = PhonePrefs.preferences(this).getString(
+            PhonePrefs.KEY_STATE_SOURCE,
+            PhonePrefs.STATE_SOURCE_WEAR_SENSOR
+        )
+        if (stateSource != PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) {
+            connectionHandler.postDelayed(connectionRefresh, CONNECTION_REFRESH_INTERVAL_MS)
+        }
     }
 
     override fun onPause() {
@@ -135,6 +147,10 @@ class MainActivity : Activity() {
         val enabled = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)
         val connected = prefs.getBoolean(PhonePrefs.KEY_WATCH_CONNECTED, false)
         val watchRunning = prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+        val useCmcLogcat = prefs.getString(
+            PhonePrefs.KEY_STATE_SOURCE,
+            PhonePrefs.STATE_SOURCE_WEAR_SENSOR
+        ) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC
         val state = PhonePrefs.defaultState(this)
         val onWrist = state == PhonePrefs.STATE_ON_WRIST
         val ringPercent = prefs.getInt(
@@ -154,6 +170,11 @@ class MainActivity : Activity() {
         val watchError = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
         val stateText = when {
             !enabled -> "Запустите мониторинг, чтобы связать звук телефона с часами."
+            useCmcLogcat && watchError == PhonePrefs.WATCH_ERROR_LOGCAT_PERMISSION -> "Samsung CMC LogCat выбран, но READ_LOGS не выдан. Нажмите кнопку ниже и выполните команду ADB на телефоне."
+            useCmcLogcat && watchError == PhonePrefs.WATCH_ERROR_LOGCAT_START_FAILED -> "Не удалось читать Cmc/CmcController. Проверьте разрешение READ_LOGS и перезапустите мониторинг."
+            useCmcLogcat && !watchRunning -> "Ожидаю событие Samsung CMC isWearing…"
+            useCmcLogcat && onWrist -> "Samsung CMC: часы на руке — звук ${ringPercent}%"
+            useCmcLogcat -> "Samsung CMC: часы сняты — звук ${ringPercent}%"
             !connected -> "Телефон не видит часы. Проверьте Galaxy Wearable и установите оба APK из одного GitHub Release."
             watchError == "permission" -> "Часам не хватает доступа к датчику. На Wear OS 6 он называется «Здоровье / Частота пульса»; откройте приложение на часах, выдайте доступ и повторите проверку."
             watchError == "launch" -> "Wear OS не разрешила запуск службы в фоне. Откройте Auto Sound Watch на часах и нажмите «Запустить мониторинг»."
@@ -166,14 +187,34 @@ class MainActivity : Activity() {
             else -> "Часы сняты — звук ${ringPercent}%"
         }
         content.addView(textView(stateText, 15f, Color.WHITE))
-        if (enabled && (!connected || !watchRunning)) {
-            val retryLabel = when (watchError) {
-                "permission" -> "Проверить после выдачи доступа"
-                "launch", "idle" -> "Проверить после запуска на часах"
-                else -> "Повторить команду часам"
+        val sourceNotReady = if (useCmcLogcat) !watchRunning else (!connected || !watchRunning)
+        if (enabled && sourceNotReady) {
+            val retryLabel = if (useCmcLogcat) {
+                when (watchError) {
+                    PhonePrefs.WATCH_ERROR_LOGCAT_PERMISSION -> "Как выдать READ_LOGS"
+                    PhonePrefs.WATCH_ERROR_LOGCAT_START_FAILED -> "Перезапустить LogCat"
+                    else -> "Запустить LogCat"
+                }
+            } else {
+                when (watchError) {
+                    "permission" -> "Проверить после выдачи доступа"
+                    "launch", "idle" -> "Проверить после запуска на часах"
+                    else -> "Повторить команду часам"
+                }
             }
             content.addView(
                 capsuleButton(retryLabel) {
+                    if (useCmcLogcat && watchError == PhonePrefs.WATCH_ERROR_LOGCAT_PERMISSION) {
+                        showReadLogsPermissionDialog()
+                    } else {
+                        PhoneStateCoordinator.retryWatchStart(this)
+                    }
+                }, matchParentParams(top = 10)
+            )
+        }
+        if (enabled && useCmcLogcat && watchRunning) {
+            content.addView(
+                capsuleButton("Перезапустить слушатель LogCat") {
                     PhoneStateCoordinator.retryWatchStart(this)
                 }, matchParentParams(top = 10)
             )
@@ -193,7 +234,7 @@ class MainActivity : Activity() {
                 capsuleButton("Разрешить переключение режимов") { openNotificationPolicySettings() },
                 matchParentParams(top = 8)
             )
-        } else if (enabled && connected && watchRunning) {
+        } else if (enabled && watchRunning && (useCmcLogcat || connected)) {
             addSpace(content, 8)
             content.addView(textView("Профиль телефона применён", 12f, TEAL))
         }
@@ -224,7 +265,11 @@ class MainActivity : Activity() {
         addSpace(content, 22)
         content.addView(
             textView(
-                "Профили и задержка сохраняются на телефоне. Связь с Galaxy Watch используется для передачи состояния на руке.",
+                if (useCmcLogcat) {
+                    "Samsung LogCat слушается только при включённом мониторинге; постоянный низкоприоритетный индикатор показывает активность. События не опрашиваются."
+                } else {
+                    "Профили и задержка сохраняются на телефоне. Состояние поступает с off-body датчика Galaxy Watch; на телефоне нет периодического опроса."
+                },
                 12f,
                 MUTED
             )
@@ -284,6 +329,36 @@ class MainActivity : Activity() {
 
         addSectionTitle(content, "Переключение")
         addDelaySlider(content)
+        addStateSourceSelector(content, prefs)
+        addSectionTitle(content, "Оповещение при смене режима")
+        addSignalSelector(
+            content,
+            label = "Звуковой сигнал",
+            prefKey = PhonePrefs.KEY_MODE_CHANGE_SOUND,
+            options = listOf(
+                PhonePrefs.SIGNAL_OFF to "Выключен",
+                PhonePrefs.SIGNAL_BEEP to "Короткий сигнал",
+                PhonePrefs.SIGNAL_DOUBLE_BEEP to "Двойной сигнал",
+                PhonePrefs.SIGNAL_CHIME to "Мягкий тон"
+            ),
+            preview = { ModeChangeNotifier.previewSound(it) }
+        )
+        addSignalSelector(
+            content,
+            label = "Вибросигнал",
+            prefKey = PhonePrefs.KEY_MODE_CHANGE_VIBRATION,
+            options = listOf(
+                PhonePrefs.SIGNAL_OFF to "Выключен",
+                PhonePrefs.SIGNAL_SHORT_VIBRATION to "Короткая вибрация",
+                PhonePrefs.SIGNAL_DOUBLE_VIBRATION to "Двойная вибрация",
+                PhonePrefs.SIGNAL_LONG_VIBRATION to "Длинная вибрация"
+            ),
+            preview = { ModeChangeNotifier.previewVibration(this, it) }
+        )
+        content.addView(
+            textView("Сигнал подаётся после применения нового профиля; звук воспроизводится через громкость мультимедиа. Выбор звука и вибрации независимый.", 11f, MUTED),
+            matchParentParams(top = 6)
+        )
         content.addView(
             checkBoxRow(
                 "Вибрация при громкости профиля 0%",
@@ -358,6 +433,26 @@ class MainActivity : Activity() {
             pendingMonitoringEnable = false
             Toast.makeText(this, "Не удалось открыть настройки доступа. Проверьте раздел «Не беспокоить» вручную.", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun showReadLogsPermissionDialog() {
+        val command = "adb shell pm grant $packageName android.permission.READ_LOGS"
+        AlertDialog.Builder(this)
+            .setTitle("Разрешить чтение LogCat")
+            .setMessage(
+                "Подключите телефон к компьютеру с Android platform-tools, включите USB-отладку и выполните команду ниже. Это одноразовое разрешение нужно только источнику Samsung CMC; оно сбрасывается при удалении приложения.\n\n$command"
+            )
+            .setPositiveButton("Скопировать команду") { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("READ_LOGS command", command))
+                Toast.makeText(this, "Команда скопирована", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Проверить снова") { _, _ ->
+                PhoneStateCoordinator.retryWatchStart(this)
+                renderCurrentScreen()
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
     }
 
     private fun showAudioControls() {
@@ -475,6 +570,80 @@ class MainActivity : Activity() {
         content.addView(
             textView("Изменение профиля применяется только после того, как состояние стабильно в течение заданного времени.", 11f, MUTED),
             matchParentParams(top = 2)
+        )
+    }
+
+    private fun addStateSourceSelector(content: LinearLayout, prefs: android.content.SharedPreferences) {
+        val options = listOf(
+            PhonePrefs.STATE_SOURCE_WEAR_SENSOR to "Датчик часов Wear OS",
+            PhonePrefs.STATE_SOURCE_SAMSUNG_CMC to "Samsung CMC LogCat"
+        )
+        val selected = prefs.getString(
+            PhonePrefs.KEY_STATE_SOURCE,
+            PhonePrefs.STATE_SOURCE_WEAR_SENSOR
+        ) ?: PhonePrefs.STATE_SOURCE_WEAR_SENSOR
+        val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+
+        content.addView(
+            textView("Источник положения часов", 13f, Color.WHITE, bold = true),
+            matchParentParams(top = 12)
+        )
+        content.addView(
+            capsuleButton(options[selectedIndex].second) {
+                AlertDialog.Builder(this)
+                    .setTitle("Источник положения часов")
+                    .setSingleChoiceItems(options.map { it.second }.toTypedArray(), selectedIndex) { dialog, index ->
+                        val (value, _) = options[index]
+                        prefs.edit().putString(PhonePrefs.KEY_STATE_SOURCE, value).apply()
+                        dialog.dismiss()
+                        if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) {
+                            PhoneStateCoordinator.startMonitoring(this)
+                        } else {
+                            stopService(Intent(this, CmcLogcatListenerService::class.java))
+                        }
+                        renderCurrentScreen()
+                    }
+                    .setNegativeButton("Закрыть", null)
+                    .show()
+            },
+            matchParentParams(top = 4)
+        )
+        content.addView(
+            textView(
+                "Samsung CMC слушает Cmc/CmcController: isWearing=true/false. Для него нужен одноразовый доступ READ_LOGS через ADB; при работе отображается постоянное уведомление, опроса нет.",
+                11f,
+                MUTED
+            ),
+            matchParentParams(top = 4)
+        )
+    }
+
+    private fun addSignalSelector(
+        content: LinearLayout,
+        label: String,
+        prefKey: String,
+        options: List<Pair<String, String>>,
+        preview: (String) -> Unit
+    ) {
+        val prefs = PhonePrefs.preferences(this)
+        val selected = prefs.getString(prefKey, PhonePrefs.SIGNAL_OFF) ?: PhonePrefs.SIGNAL_OFF
+        val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+        content.addView(textView(label, 13f, Color.WHITE, bold = true), matchParentParams(top = 10))
+        content.addView(
+            capsuleButton(options[selectedIndex].second) {
+                AlertDialog.Builder(this)
+                    .setTitle(label)
+                    .setSingleChoiceItems(options.map { it.second }.toTypedArray(), selectedIndex) { dialog, index ->
+                        val (value, _) = options[index]
+                        prefs.edit().putString(prefKey, value).apply()
+                        dialog.dismiss()
+                        if (value != PhonePrefs.SIGNAL_OFF) preview(value)
+                        renderCurrentScreen()
+                    }
+                    .setNegativeButton("Закрыть", null)
+                    .show()
+            },
+            matchParentParams(top = 4)
         )
     }
 

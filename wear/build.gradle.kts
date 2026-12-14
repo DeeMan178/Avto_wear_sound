@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+val ciRunAttempt = System.getenv("GITHUB_RUN_ATTEMPT")?.toIntOrNull() ?: 0
+
 android {
     namespace = "com.custom.autosoundwatch"
     compileSdk = 35
@@ -12,10 +15,25 @@ android {
         applicationId = "com.custom.autosoundwatch"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
+        versionCode = if (ciRunNumber > 0) 1_000 + ciRunNumber * 100 + ciRunAttempt else 7
         val runId = System.getenv("GITHUB_RUN_ID") ?: "local"
-        val runAttempt = System.getenv("GITHUB_RUN_ATTEMPT") ?: "0"
-        versionName = "1.3.2-build$runId-$runAttempt"
+        versionName = "1.3.3-build$runId-$ciRunAttempt"
+    }
+
+    signingConfigs {
+        create("stableCi") {
+            storeFile = rootProject.file("signing/ci-debug-signing.p12")
+            storeType = "PKCS12"
+            storePassword = "asw-public-test-only"
+            keyAlias = "aswdebug"
+            keyPassword = "asw-public-test-only"
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("stableCi")
+        }
     }
 
     compileOptions {

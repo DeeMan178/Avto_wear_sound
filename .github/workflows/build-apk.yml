@@ -33,8 +33,10 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon :mobile:assembleDebug :wear:assembleDebug
 
-      - name: Verify phone and watch APK pairing
+      - name: Verify phone and watch APK pairing and upgrade continuity
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           android_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
@@ -90,6 +92,10 @@ jobs:
             echo "::error::Incomplete APK metadata (phone='$phone_metadata', watch='$watch_metadata')"
             exit 1
           fi
+          if (( phone_version_code <= 6 )); then
+            echo "::error::New APK versionCode $phone_version_code must be greater than the last published code 6"
+            exit 1
+          fi
           if [[ "$phone_package" != "com.custom.autosoundwatch" || "$watch_package" != "$phone_package" ]]; then
             echo "::error::Phone/watch package IDs do not match: '$phone_package' / '$watch_package'"
             exit 1
@@ -102,12 +108,44 @@ jobs:
             echo "::error::Phone/watch APK signing certificates do not match: '$phone_certificate' / '$watch_certificate'"
             exit 1
           fi
+          previous_stable_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq 'map(select(.draft == false) | select(any(.assets[]?; .name == "ci-compatibility.txt"))) | .[0].tag_name // empty')"
+          if [[ -n "$previous_stable_tag" ]]; then
+            compatibility_file="$RUNNER_TEMP/previous-ci-compatibility.txt"
+            gh release download "$previous_stable_tag" --repo "$GITHUB_REPOSITORY" --pattern ci-compatibility.txt --dir "$RUNNER_TEMP"
+            downloaded_compatibility="$RUNNER_TEMP/ci-compatibility.txt"
+            test -s "$downloaded_compatibility" || { echo "::error::Missing signing compatibility record from $previous_stable_tag"; exit 1; }
+            mv "$downloaded_compatibility" "$compatibility_file"
+            baseline_version_code="$(sed -n 's/^versionCode=//p' "$compatibility_file")"
+            baseline_certificate="$(sed -n 's/^certificateSha256=//p' "$compatibility_file")"
+            if [[ ! "$baseline_version_code" =~ ^[0-9]+$ || -z "$baseline_certificate" ]]; then
+              echo "::error::Invalid CI compatibility record in release $previous_stable_tag"
+              exit 1
+            fi
+            if (( phone_version_code <= baseline_version_code )); then
+              echo "::error::New versionCode $phone_version_code is not greater than previous stable CI build $baseline_version_code"
+              exit 1
+            fi
+            if [[ "$phone_certificate" != "$baseline_certificate" ]]; then
+              echo "::error::Signing certificate changed from the previous stable release ($baseline_certificate -> $phone_certificate); Android updates require the same key."
+              exit 1
+            fi
+          fi
+          {
+            echo "ASW_CI_VERSION_CODE=$phone_version_code"
+            echo "ASW_CI_CERTIFICATE_SHA256=$phone_certificate"
+          } >> "$GITHUB_ENV"
           {
             echo "## Paired APK verification"
             echo
             echo "- Package: \`$phone_package\`"
             echo "- Version: \`$phone_version_name\` (code \`$phone_version_code\`)"
             echo "- Shared signing certificate SHA-256: \`$phone_certificate\`"
+            echo "- Stable test signing key configured; future builds must keep this certificate to update in place."
+            if [[ -n "$previous_stable_tag" ]]; then
+              echo "- Upgrade continuity: version code is above \`$baseline_version_code\`; signer matches \`$previous_stable_tag\`."
+            else
+              echo "- Upgrade continuity baseline: this is the first build with a compatibility record; old temporary-key APKs still require one migration."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload phone APK artifact
         uses: actions/upload-artifact@v4
@@ -136,6 +174,9 @@ jobs:
           test -n "$wear_apk" || { echo "Watch APK not found" >&2; exit 1; }
           cp "$mobile_apk" release-assets/mobile-debug.apk
           cp "$wear_apk" release-assets/wear-debug.apk
+          printf 'versionCode=%s\ncertificateSha256=%s\n' \
+            "$ASW_CI_VERSION_CODE" "$ASW_CI_CERTIFICATE_SHA256" \
+            > release-assets/ci-compatibility.txt
           ls -lh release-assets
 
       - name: Publish APKs as a GitHub Release
@@ -149,7 +190,7 @@ jobs:
           release_title="Auto Sound Watch debug build #${GITHUB_RUN_NUMBER} (${short_sha})"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           release_notes=$(cat <<EOF
-          Automated Android Debug APKs for this workflow run. These builds do not use a release signing key.
+          Automated Android Debug APKs for this workflow run. They use the stable public CI test signing key checked into this repository so later builds can update in place; anyone with repository access can sign a replacement APK. This key is not intended for production or Google Play distribution.
 
           Source commit: ${GITHUB_SHA}
           Source ref: ${GITHUB_REF}
@@ -164,12 +205,14 @@ jobs:
             gh release upload "$release_tag" \
               release-assets/mobile-debug.apk \
               release-assets/wear-debug.apk \
+              release-assets/ci-compatibility.txt \
               --clobber \
               --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$release_tag" \
               release-assets/mobile-debug.apk \
               release-assets/wear-debug.apk \
+              release-assets/ci-compatibility.txt \
               --target "$GITHUB_SHA" \
               --title "$release_title" \
               --notes "$release_notes" \

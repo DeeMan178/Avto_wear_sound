@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
@@ -36,7 +37,24 @@ object PhonePrefs {
     const val KEY_NOTIFICATION_OFF = "phone_notification_off_wrist"
     const val KEY_DELAY_SECONDS = "switch_delay_seconds"
     const val KEY_VIBRATE_AT_ZERO = "vibrate_at_zero"
+    const val KEY_MODE_CHANGE_SOUND = "mode_change_sound"
+    const val KEY_MODE_CHANGE_VIBRATION = "mode_change_vibration"
+    const val KEY_STATE_SOURCE = "state_source"
     const val KEY_RESTORE_ON_DISCONNECT = "restore_on_disconnect"
+
+    const val STATE_SOURCE_WEAR_SENSOR = "wear_sensor"
+    const val STATE_SOURCE_SAMSUNG_CMC = "samsung_cmc_logcat"
+
+    const val WATCH_ERROR_LOGCAT_PERMISSION = "logcat_permission"
+    const val WATCH_ERROR_LOGCAT_START_FAILED = "logcat_start_failed"
+
+    const val SIGNAL_OFF = "off"
+    const val SIGNAL_BEEP = "beep"
+    const val SIGNAL_DOUBLE_BEEP = "double_beep"
+    const val SIGNAL_CHIME = "chime"
+    const val SIGNAL_SHORT_VIBRATION = "short_vibration"
+    const val SIGNAL_DOUBLE_VIBRATION = "double_vibration"
+    const val SIGNAL_LONG_VIBRATION = "long_vibration"
 
     const val KEY_ORIGINAL_SAVED = "original_sound_saved"
     const val KEY_ORIGINAL_RING = "original_ring_volume"
@@ -295,8 +313,22 @@ object PhoneStateCoordinator {
     fun startMonitoring(context: Context) {
         val appContext = context.applicationContext
         val prefs = PhonePrefs.preferences(appContext)
+        val useCmcLogcat = stateSource(appContext) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC
         cancelPending(appContext)
         cancelStartResponseTimeout()
+
+        if (useCmcLogcat && !CmcLogcatListenerService.hasReadLogsPermission(appContext)) {
+            appContext.stopService(Intent(appContext, CmcLogcatListenerService::class.java))
+            PhoneWearMessenger.sendMonitoring(appContext, false)
+            prefs.edit()
+                .putBoolean(PhonePrefs.KEY_MONITORING, true)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .putString(PhonePrefs.KEY_WATCH_ERROR, PhonePrefs.WATCH_ERROR_LOGCAT_PERMISSION)
+                .apply()
+            PhonePrefs.notifyUi(appContext)
+            return
+        }
+
         val currentState = PhonePrefs.defaultState(appContext)
         synchronized(profileApplyLock) {
             PhoneAudioController.captureOriginalIfNeeded(appContext)
@@ -308,9 +340,16 @@ object PhoneStateCoordinator {
             PhoneAudioController.applyProfile(appContext, currentState)
             prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, currentState).apply()
         }
-        PhoneWearMessenger.sendMonitoring(appContext, true)
-        PhoneWearMessenger.refreshConnection(appContext)
-        scheduleStartResponseTimeout(appContext)
+
+        if (useCmcLogcat) {
+            PhoneWearMessenger.sendMonitoring(appContext, false)
+            startCmcLogcatListener(appContext)
+        } else {
+            appContext.stopService(Intent(appContext, CmcLogcatListenerService::class.java))
+            PhoneWearMessenger.sendMonitoring(appContext, true)
+            PhoneWearMessenger.refreshConnection(appContext)
+            scheduleStartResponseTimeout(appContext)
+        }
         PhonePrefs.notifyUi(appContext)
     }
 
@@ -329,16 +368,27 @@ object PhoneStateCoordinator {
                 PhoneAudioController.restoreOriginal(appContext)
             }
         }
+        appContext.stopService(Intent(appContext, CmcLogcatListenerService::class.java))
         PhoneWearMessenger.sendMonitoring(appContext, false)
         PhonePrefs.notifyUi(appContext)
     }
 
     fun receiveWatchState(context: Context, state: String) {
+        receiveStateFromSource(context, state, PhonePrefs.STATE_SOURCE_WEAR_SENSOR)
+    }
+
+    fun receiveCmcLogcatState(context: Context, state: String) {
+        receiveStateFromSource(context, state, PhonePrefs.STATE_SOURCE_SAMSUNG_CMC)
+    }
+
+    private fun receiveStateFromSource(context: Context, state: String, source: String) {
         if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return
         val appContext = context.applicationContext
-        if (dispatchToMain { receiveWatchState(appContext, state) }) return
-        cancelStartResponseTimeout()
+        if (dispatchToMain { receiveStateFromSource(appContext, state, source) }) return
         val prefs = PhonePrefs.preferences(appContext)
+        if (stateSource(appContext) != source) return
+
+        cancelStartResponseTimeout()
         synchronized(profileApplyLock) {
             prefs.edit()
                 .putString(PhonePrefs.KEY_WATCH_STATE, state)
@@ -372,9 +422,50 @@ object PhoneStateCoordinator {
         PhonePrefs.notifyUi(appContext)
     }
 
+    fun markCmcLogcatStarted(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) ||
+            stateSource(appContext) != PhonePrefs.STATE_SOURCE_SAMSUNG_CMC
+        ) return
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
+            .remove(PhonePrefs.KEY_WATCH_ERROR)
+            .apply()
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun markCmcLogcatFailed(context: Context, error: String) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) return
+        prefs.edit()
+            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            .putString(PhonePrefs.KEY_WATCH_ERROR, error)
+            .apply()
+        PhonePrefs.notifyUi(appContext)
+    }
+
+    fun markCmcLogcatStopped(context: Context) {
+        val appContext = context.applicationContext
+        val prefs = PhonePrefs.preferences(appContext)
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) return
+        val monitoring = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)
+        val existingError = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
+        val editor = prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+        if (monitoring && existingError == null) {
+            editor.putString(PhonePrefs.KEY_WATCH_ERROR, PhonePrefs.WATCH_ERROR_LOGCAT_START_FAILED)
+        } else if (!monitoring) {
+            editor.remove(PhonePrefs.KEY_WATCH_ERROR)
+        }
+        editor.apply()
+        PhonePrefs.notifyUi(appContext)
+    }
+
     fun applyProfileIfCurrent(context: Context, state: String): Boolean {
         if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return false
         val appContext = context.applicationContext
+        var profileChanged = false
         synchronized(profileApplyLock) {
             val prefs = PhonePrefs.preferences(appContext)
             if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) ||
@@ -383,15 +474,20 @@ object PhoneStateCoordinator {
                 prefs.getString(PhonePrefs.KEY_APPLIED_STATE, null) == state
             ) return false
 
+            val previousAppliedState = prefs.getString(PhonePrefs.KEY_APPLIED_STATE, null)
             PhoneAudioController.captureOriginalIfNeeded(appContext)
             PhoneAudioController.applyProfile(appContext, state)
             prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, state).apply()
-            return true
+            profileChanged = previousAppliedState != null && previousAppliedState != state
         }
+        if (profileChanged) ModeChangeNotifier.notifyProfileChanged(appContext, state)
+        return true
     }
 
     fun refreshConnection(context: Context) {
-        PhoneWearMessenger.refreshConnection(context.applicationContext)
+        val appContext = context.applicationContext
+        if (stateSource(appContext) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) return
+        PhoneWearMessenger.refreshConnection(appContext)
     }
 
     fun retryWatchStart(context: Context) {
@@ -399,6 +495,17 @@ object PhoneStateCoordinator {
         val prefs = PhonePrefs.preferences(appContext)
         if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) return
         cancelStartResponseTimeout()
+
+        if (stateSource(appContext) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) {
+            if (!CmcLogcatListenerService.hasReadLogsPermission(appContext)) {
+                markCmcLogcatFailed(appContext, PhonePrefs.WATCH_ERROR_LOGCAT_PERMISSION)
+                return
+            }
+            startCmcLogcatListener(appContext)
+            PhonePrefs.notifyUi(appContext)
+            return
+        }
+
         cancelPending(appContext)
         synchronized(profileApplyLock) {
             prefs.edit()
@@ -424,6 +531,10 @@ object PhoneStateCoordinator {
         }
 
         prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, true).apply()
+        if (stateSource(appContext) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) {
+            if (!wasConnected) PhonePrefs.notifyUi(appContext)
+            return
+        }
         if (!wasConnected || !wasRunning) {
             val monitoring = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)
             val hasWatchIssue = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) != null
@@ -441,6 +552,10 @@ object PhoneStateCoordinator {
         if (dispatchToMain { handlePeerConnected(appContext, node) }) return
         val prefs = PhonePrefs.preferences(appContext)
         prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, true).apply()
+        if (stateSource(appContext) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) {
+            PhonePrefs.notifyUi(appContext)
+            return
+        }
         val monitoring = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)
         val hasWatchIssue = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) != null
         val command = if (monitoring && !hasWatchIssue) "START" else "SYNC"
@@ -457,10 +572,12 @@ object PhoneStateCoordinator {
     ) {
         if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return
         val appContext = context.applicationContext
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_WEAR_SENSOR) return
         if (dispatchToMain {
                 receiveWatchSnapshot(appContext, state, watchMonitoring, updatedAt)
             }
         ) return
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_WEAR_SENSOR) return
 
         val prefs = PhonePrefs.preferences(appContext)
         val lastUpdatedAt = prefs.getLong(PhonePrefs.KEY_LAST_WATCH_SNAPSHOT_AT, 0L)
@@ -491,6 +608,7 @@ object PhoneStateCoordinator {
     fun markWatchIssue(context: Context, issue: String) {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchIssue(appContext, issue) }) return
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_WEAR_SENSOR) return
         cancelStartResponseTimeout()
         cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
@@ -509,6 +627,7 @@ object PhoneStateCoordinator {
     fun markWatchIdle(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchIdle(appContext) }) return
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_WEAR_SENSOR) return
         cancelStartResponseTimeout()
         cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
@@ -532,6 +651,13 @@ object PhoneStateCoordinator {
     fun handlePeerDisconnected(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { handlePeerDisconnected(appContext) }) return
+        if (stateSource(appContext) == PhonePrefs.STATE_SOURCE_SAMSUNG_CMC) {
+            val prefs = PhonePrefs.preferences(appContext)
+            val changed = prefs.getBoolean(PhonePrefs.KEY_WATCH_CONNECTED, false)
+            prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, false).apply()
+            if (changed) PhonePrefs.notifyUi(appContext)
+            return
+        }
         cancelStartResponseTimeout()
         cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
@@ -552,6 +678,7 @@ object PhoneStateCoordinator {
     fun handleWatchStopped(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { handleWatchStopped(appContext) }) return
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_WEAR_SENSOR) return
         cancelStartResponseTimeout()
         cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
@@ -571,6 +698,7 @@ object PhoneStateCoordinator {
     fun markWatchRunning(context: Context) {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchRunning(appContext) }) return
+        if (stateSource(appContext) != PhonePrefs.STATE_SOURCE_WEAR_SENSOR) return
         cancelStartResponseTimeout()
         PhonePrefs.preferences(appContext).edit()
             .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
@@ -636,6 +764,24 @@ object PhoneStateCoordinator {
             Log.w(TAG, "Could not cancel queued profile application", error)
         }
     }
+
+    private fun startCmcLogcatListener(context: Context) {
+        try {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, CmcLogcatListenerService::class.java)
+            )
+        } catch (error: RuntimeException) {
+            Log.e(TAG, "Could not start Samsung CMC LogCat listener", error)
+            markCmcLogcatFailed(context, PhonePrefs.WATCH_ERROR_LOGCAT_START_FAILED)
+        }
+    }
+
+    private fun stateSource(context: Context): String =
+        PhonePrefs.preferences(context).getString(
+            PhonePrefs.KEY_STATE_SOURCE,
+            PhonePrefs.STATE_SOURCE_WEAR_SENSOR
+        ) ?: PhonePrefs.STATE_SOURCE_WEAR_SENSOR
 
     private fun dispatchToMain(action: () -> Unit): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) return false
