@@ -7,11 +7,17 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequest
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
+import java.util.concurrent.TimeUnit
 
 object PhonePrefs {
     const val FILE = "auto_sound_watch_settings"
@@ -109,7 +115,7 @@ object PhoneAudioController {
 
         val requestedMode = when {
             ringPercent > 0 -> AudioManager.RINGER_MODE_NORMAL
-            prefs.getBoolean(PhonePrefs.KEY_VIBRATE_AT_ZERO, true) -> AudioManager.RINGER_MODE_VIBRATE
+            prefs.getBoolean(PhonePrefs.KEY_VIBRATE_AT_ZERO, false) -> AudioManager.RINGER_MODE_VIBRATE
             else -> AudioManager.RINGER_MODE_SILENT
         }
         try {
@@ -279,25 +285,29 @@ object PhoneWearMessenger {
 
 object PhoneStateCoordinator {
     private const val MONITOR_START_RESPONSE_TIMEOUT_MS = 15_000L
+    private const val PROFILE_APPLY_WORK_NAME = "apply_phone_profile_for_watch_state"
+    private const val TAG = "AutoSoundWatch"
     private val handler = Handler(Looper.getMainLooper())
+    private val profileApplyLock = Any()
     private var pendingTask: Runnable? = null
     private var startResponseTimeout: Runnable? = null
 
     fun startMonitoring(context: Context) {
         val appContext = context.applicationContext
         val prefs = PhonePrefs.preferences(appContext)
-        cancelPending()
+        cancelPending(appContext)
         cancelStartResponseTimeout()
-        PhoneAudioController.captureOriginalIfNeeded(appContext)
-        prefs.edit()
-            .putBoolean(PhonePrefs.KEY_MONITORING, true)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-            .remove(PhonePrefs.KEY_WATCH_ERROR)
-            .apply()
-
         val currentState = PhonePrefs.defaultState(appContext)
-        PhoneAudioController.applyProfile(appContext, currentState)
-        prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, currentState).apply()
+        synchronized(profileApplyLock) {
+            PhoneAudioController.captureOriginalIfNeeded(appContext)
+            prefs.edit()
+                .putBoolean(PhonePrefs.KEY_MONITORING, true)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .remove(PhonePrefs.KEY_WATCH_ERROR)
+                .apply()
+            PhoneAudioController.applyProfile(appContext, currentState)
+            prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, currentState).apply()
+        }
         PhoneWearMessenger.sendMonitoring(appContext, true)
         PhoneWearMessenger.refreshConnection(appContext)
         scheduleStartResponseTimeout(appContext)
@@ -307,17 +317,19 @@ object PhoneStateCoordinator {
     fun stopMonitoring(context: Context) {
         val appContext = context.applicationContext
         val prefs = PhonePrefs.preferences(appContext)
-        cancelPending()
+        cancelPending(appContext)
         cancelStartResponseTimeout()
-        prefs.edit()
-            .putBoolean(PhonePrefs.KEY_MONITORING, false)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-            .remove(PhonePrefs.KEY_WATCH_ERROR)
-            .apply()
-        PhoneWearMessenger.sendMonitoring(appContext, false)
-        if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
-            PhoneAudioController.restoreOriginal(appContext)
+        synchronized(profileApplyLock) {
+            prefs.edit()
+                .putBoolean(PhonePrefs.KEY_MONITORING, false)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .remove(PhonePrefs.KEY_WATCH_ERROR)
+                .apply()
+            if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
+                PhoneAudioController.restoreOriginal(appContext)
+            }
         }
+        PhoneWearMessenger.sendMonitoring(appContext, false)
         PhonePrefs.notifyUi(appContext)
     }
 
@@ -327,38 +339,55 @@ object PhoneStateCoordinator {
         if (dispatchToMain { receiveWatchState(appContext, state) }) return
         cancelStartResponseTimeout()
         val prefs = PhonePrefs.preferences(appContext)
-        prefs.edit()
-            .putString(PhonePrefs.KEY_WATCH_STATE, state)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
-            .remove(PhonePrefs.KEY_WATCH_ERROR)
-            .apply()
+        synchronized(profileApplyLock) {
+            prefs.edit()
+                .putString(PhonePrefs.KEY_WATCH_STATE, state)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, true)
+                .remove(PhonePrefs.KEY_WATCH_ERROR)
+                .apply()
+        }
 
         if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) {
             val appliedState = prefs.getString(PhonePrefs.KEY_APPLIED_STATE, null)
             if (state == appliedState) {
-                cancelPending()
+                cancelPending(appContext)
             } else {
-                cancelPending()
+                cancelPending(appContext)
                 val delayMillis = prefs.getInt(PhonePrefs.KEY_DELAY_SECONDS, 3)
                     .coerceIn(0, 300) * 1_000L
+                // WorkManager survives process death; the Handler remains the low-latency fast path.
+                enqueueProfileApply(appContext, state, delayMillis)
                 val task = Runnable {
-                    val latest = PhonePrefs.preferences(appContext)
-                    if (latest.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
-                        latest.getString(PhonePrefs.KEY_WATCH_STATE, null) == state &&
-                        latest.getString(PhonePrefs.KEY_APPLIED_STATE, null) != state
-                    ) {
-                        PhoneAudioController.captureOriginalIfNeeded(appContext)
-                        PhoneAudioController.applyProfile(appContext, state)
-                        latest.edit().putString(PhonePrefs.KEY_APPLIED_STATE, state).apply()
-                    }
+                    applyProfileIfCurrent(appContext, state)
                     pendingTask = null
+                    cancelPersistentProfileApply(appContext)
                     PhonePrefs.notifyUi(appContext)
                 }
                 pendingTask = task
                 if (delayMillis == 0L) task.run() else handler.postDelayed(task, delayMillis)
             }
+        } else {
+            cancelPending(appContext)
         }
         PhonePrefs.notifyUi(appContext)
+    }
+
+    fun applyProfileIfCurrent(context: Context, state: String): Boolean {
+        if (state != PhonePrefs.STATE_ON_WRIST && state != PhonePrefs.STATE_OFF_WRIST) return false
+        val appContext = context.applicationContext
+        synchronized(profileApplyLock) {
+            val prefs = PhonePrefs.preferences(appContext)
+            if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) ||
+                !prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) ||
+                prefs.getString(PhonePrefs.KEY_WATCH_STATE, null) != state ||
+                prefs.getString(PhonePrefs.KEY_APPLIED_STATE, null) == state
+            ) return false
+
+            PhoneAudioController.captureOriginalIfNeeded(appContext)
+            PhoneAudioController.applyProfile(appContext, state)
+            prefs.edit().putString(PhonePrefs.KEY_APPLIED_STATE, state).apply()
+            return true
+        }
     }
 
     fun refreshConnection(context: Context) {
@@ -370,10 +399,13 @@ object PhoneStateCoordinator {
         val prefs = PhonePrefs.preferences(appContext)
         if (!prefs.getBoolean(PhonePrefs.KEY_MONITORING, false)) return
         cancelStartResponseTimeout()
-        prefs.edit()
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-            .remove(PhonePrefs.KEY_WATCH_ERROR)
-            .apply()
+        cancelPending(appContext)
+        synchronized(profileApplyLock) {
+            prefs.edit()
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .remove(PhonePrefs.KEY_WATCH_ERROR)
+                .apply()
+        }
         PhoneWearMessenger.refreshConnection(appContext)
         scheduleStartResponseTimeout(appContext)
         PhonePrefs.notifyUi(appContext)
@@ -438,13 +470,15 @@ object PhoneStateCoordinator {
             prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) == watchMonitoring
         if (alreadyApplied) return
 
-        val editor = prefs.edit()
-            .putString(PhonePrefs.KEY_WATCH_STATE, state)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, watchMonitoring)
-        if (updatedAt > lastUpdatedAt) {
-            editor.putLong(PhonePrefs.KEY_LAST_WATCH_SNAPSHOT_AT, updatedAt)
+        synchronized(profileApplyLock) {
+            val editor = prefs.edit()
+                .putString(PhonePrefs.KEY_WATCH_STATE, state)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, watchMonitoring)
+            if (updatedAt > lastUpdatedAt) {
+                editor.putLong(PhonePrefs.KEY_LAST_WATCH_SNAPSHOT_AT, updatedAt)
+            }
+            editor.apply()
         }
-        editor.apply()
 
         if (watchMonitoring) {
             receiveWatchState(appContext, state)
@@ -458,13 +492,17 @@ object PhoneStateCoordinator {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchIssue(appContext, issue) }) return
         cancelStartResponseTimeout()
+        cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
-        val changed = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) != issue ||
-            prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-        prefs.edit()
-            .putString(PhonePrefs.KEY_WATCH_ERROR, issue)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-            .apply()
+        var changed = false
+        synchronized(profileApplyLock) {
+            changed = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null) != issue ||
+                prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            prefs.edit()
+                .putString(PhonePrefs.KEY_WATCH_ERROR, issue)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .apply()
+        }
         if (changed) PhonePrefs.notifyUi(appContext)
     }
 
@@ -472,18 +510,22 @@ object PhoneStateCoordinator {
         val appContext = context.applicationContext
         if (dispatchToMain { markWatchIdle(appContext) }) return
         cancelStartResponseTimeout()
+        cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
-        val error = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
-        val hasSpecificWatchIssue = error == "permission" || error == "launch" ||
-            error == "sensor" || error == "start_failed"
-        val shouldShowIdle = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
-            !hasSpecificWatchIssue
-        val nextError = if (shouldShowIdle) "idle" else error
-        val changed = prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) || error != nextError
-        val editor = prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-        if (nextError == null) editor.remove(PhonePrefs.KEY_WATCH_ERROR)
-        else editor.putString(PhonePrefs.KEY_WATCH_ERROR, nextError)
-        editor.apply()
+        var changed = false
+        synchronized(profileApplyLock) {
+            val error = prefs.getString(PhonePrefs.KEY_WATCH_ERROR, null)
+            val hasSpecificWatchIssue = error == "permission" || error == "launch" ||
+                error == "sensor" || error == "start_failed"
+            val shouldShowIdle = prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
+                !hasSpecificWatchIssue
+            val nextError = if (shouldShowIdle) "idle" else error
+            changed = prefs.getBoolean(PhonePrefs.KEY_WATCH_RUNNING, false) || error != nextError
+            val editor = prefs.edit().putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+            if (nextError == null) editor.remove(PhonePrefs.KEY_WATCH_ERROR)
+            else editor.putString(PhonePrefs.KEY_WATCH_ERROR, nextError)
+            editor.apply()
+        }
         if (changed) PhonePrefs.notifyUi(appContext)
     }
 
@@ -491,16 +533,18 @@ object PhoneStateCoordinator {
         val appContext = context.applicationContext
         if (dispatchToMain { handlePeerDisconnected(appContext) }) return
         cancelStartResponseTimeout()
+        cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
-        cancelPending()
-        prefs.edit()
-            .putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, false)
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-            .apply()
-        if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
-            prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)
-        ) {
-            PhoneAudioController.restoreOriginal(appContext)
+        synchronized(profileApplyLock) {
+            prefs.edit()
+                .putBoolean(PhonePrefs.KEY_WATCH_CONNECTED, false)
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .apply()
+            if (prefs.getBoolean(PhonePrefs.KEY_MONITORING, false) &&
+                prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)
+            ) {
+                PhoneAudioController.restoreOriginal(appContext)
+            }
         }
         PhonePrefs.notifyUi(appContext)
     }
@@ -509,15 +553,17 @@ object PhoneStateCoordinator {
         val appContext = context.applicationContext
         if (dispatchToMain { handleWatchStopped(appContext) }) return
         cancelStartResponseTimeout()
+        cancelPending(appContext)
         val prefs = PhonePrefs.preferences(appContext)
-        cancelPending()
-        prefs.edit()
-            .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
-            .putBoolean(PhonePrefs.KEY_MONITORING, false)
-            .remove(PhonePrefs.KEY_WATCH_ERROR)
-            .apply()
-        if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
-            PhoneAudioController.restoreOriginal(appContext)
+        synchronized(profileApplyLock) {
+            prefs.edit()
+                .putBoolean(PhonePrefs.KEY_WATCH_RUNNING, false)
+                .putBoolean(PhonePrefs.KEY_MONITORING, false)
+                .remove(PhonePrefs.KEY_WATCH_ERROR)
+                .apply()
+            if (prefs.getBoolean(PhonePrefs.KEY_RESTORE_ON_DISCONNECT, true)) {
+                PhoneAudioController.restoreOriginal(appContext)
+            }
         }
         PhonePrefs.notifyUi(appContext)
     }
@@ -556,10 +602,39 @@ object PhoneStateCoordinator {
         startResponseTimeout = null
     }
 
-    fun cancelPending() {
-        if (dispatchToMain { cancelPending() }) return
+    fun cancelPending(context: Context) {
+        val appContext = context.applicationContext
+        if (dispatchToMain { cancelPending(appContext) }) return
         pendingTask?.let(handler::removeCallbacks)
         pendingTask = null
+        cancelPersistentProfileApply(appContext)
+    }
+
+    private fun enqueueProfileApply(context: Context, state: String, delayMillis: Long) {
+        runCatching {
+            val requestBuilder = OneTimeWorkRequest.Builder(PhoneProfileApplyWorker::class.java)
+                .setInputData(Data.Builder().putString(PhoneProfileApplyWorker.INPUT_STATE, state).build())
+                .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
+            if (delayMillis == 0L) {
+                requestBuilder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            }
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                PROFILE_APPLY_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                requestBuilder.build()
+            )
+        }.onFailure { error ->
+            Log.e(TAG, "Could not queue persistent profile application", error)
+        }
+    }
+
+    private fun cancelPersistentProfileApply(context: Context) {
+        runCatching {
+            WorkManager.getInstance(context.applicationContext)
+                .cancelUniqueWork(PROFILE_APPLY_WORK_NAME)
+        }.onFailure { error ->
+            Log.w(TAG, "Could not cancel queued profile application", error)
+        }
     }
 
     private fun dispatchToMain(action: () -> Unit): Boolean {

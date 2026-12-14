@@ -12,10 +12,10 @@ android {
         applicationId = "com.custom.autosoundwatch"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
+        versionCode = 6
         val runId = System.getenv("GITHUB_RUN_ID") ?: "local"
         val runAttempt = System.getenv("GITHUB_RUN_ATTEMPT") ?: "0"
-        versionName = "1.3.1-build$runId-$runAttempt"
+        versionName = "1.3.2-build$runId-$runAttempt"
     }
 
     compileOptions {

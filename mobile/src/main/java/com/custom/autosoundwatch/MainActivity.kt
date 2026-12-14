@@ -287,7 +287,7 @@ class MainActivity : Activity() {
         content.addView(
             checkBoxRow(
                 "Вибрация при громкости профиля 0%",
-                prefs.getBoolean(PhonePrefs.KEY_VIBRATE_AT_ZERO, true)
+                prefs.getBoolean(PhonePrefs.KEY_VIBRATE_AT_ZERO, false)
             ) { checked ->
                 prefs.edit().putBoolean(PhonePrefs.KEY_VIBRATE_AT_ZERO, checked).apply()
             },
